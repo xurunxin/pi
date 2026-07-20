@@ -49,6 +49,88 @@ export type ToolExecutionMode = "sequential" | "parallel";
  */
 export type QueueMode = "all" | "one-at-a-time";
 
+/** Identifies which pending queue owns an agent message. */
+export type AgentQueueKind = "steer" | "follow_up";
+
+/** Identifies the loop boundary that selected a pending queue batch. */
+export type AgentQueueDrainSource =
+	| "initial_poll"
+	| "post_turn"
+	| "follow_up"
+	| "continue_assistant_tail"
+	| "continue_existing_context";
+
+/** Durable identity supplied by the host for a queued message. */
+export interface AgentQueueIdentity<TMetadata = unknown> {
+	readonly id: string;
+	readonly idempotencyKey?: string;
+	readonly payloadDigest?: string;
+	readonly correlationId?: string;
+	readonly logicalSequence?: number;
+	readonly metadata?: TMetadata;
+}
+
+/** Options accepted by {@link Agent.enqueue}. */
+export interface AgentQueueEnqueueOptions<TMetadata = unknown> extends AgentQueueIdentity<TMetadata> {
+	readonly kind: AgentQueueKind;
+}
+
+/** Stable envelope retained while an agent message is pending. */
+export interface AgentQueueItem<TMetadata = unknown> extends AgentQueueIdentity<TMetadata> {
+	readonly kind: AgentQueueKind;
+	readonly message: AgentMessage;
+}
+
+/** A non-destructively selected FIFO queue batch. */
+export interface AgentQueueBatch<TMetadata = unknown> {
+	readonly items: readonly AgentQueueItem<TMetadata>[];
+	readonly mode: QueueMode;
+	readonly source: AgentQueueDrainSource;
+}
+
+/** Terminal state reported for the queue work observed by one agent run. */
+export type AgentQueueRunDisposition = "completed" | "aborted" | "error" | "context_applied";
+
+export interface AgentQueueCancelContext<TMetadata = unknown> {
+	readonly items: readonly AgentQueueItem<TMetadata>[];
+	readonly reason?: string;
+}
+
+export interface AgentQueueContextAppliedContext<TMetadata = unknown> {
+	readonly batch: AgentQueueBatch<TMetadata>;
+	readonly context: readonly AgentMessage[];
+}
+
+export interface AgentQueueRunDispositionContext<TMetadata = unknown> {
+	readonly disposition: AgentQueueRunDisposition;
+	readonly batch?: AgentQueueBatch<TMetadata>;
+	readonly error?: unknown;
+}
+
+export interface AgentQueueApplyContext {
+	readonly kind: AgentQueueKind;
+	readonly source: AgentQueueDrainSource;
+	readonly context: AgentContext;
+	readonly newMessages: AgentMessage[];
+	readonly emit: (event: AgentEvent) => void | Promise<void>;
+}
+
+export interface AgentQueueAdapter {
+	hasQueuedItems(kind: AgentQueueKind): boolean;
+	applyQueuedItems(context: AgentQueueApplyContext): Promise<number>;
+}
+
+/** Awaited durability boundaries for queue ownership and application. */
+export interface AgentQueueLifecycleHooks<TMetadata = unknown> {
+	onEnqueue(context: { readonly item: AgentQueueItem<TMetadata> }, signal?: AbortSignal): void | Promise<void>;
+	onBeforeDrain(batch: AgentQueueBatch<TMetadata>, signal?: AbortSignal): void | Promise<void>;
+	onContextApplied(context: AgentQueueContextAppliedContext<TMetadata>, signal?: AbortSignal): void | Promise<void>;
+	onApplied(batch: AgentQueueBatch<TMetadata>, signal?: AbortSignal): void | Promise<void>;
+	onCancel(context: AgentQueueCancelContext<TMetadata>, signal?: AbortSignal): void | Promise<void>;
+	onRunDisposition(context: AgentQueueRunDispositionContext<TMetadata>, signal?: AbortSignal): void | Promise<void>;
+	onSettled(context: AgentQueueRunDispositionContext<TMetadata>, signal?: AbortSignal): void | Promise<void>;
+}
+
 /** A single tool call content block emitted by an assistant message. */
 export type AgentToolCall = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
 
@@ -250,6 +332,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Contract: must not throw or reject. Return [] when no follow-up messages are available.
 	 */
 	getFollowUpMessages?: () => Promise<AgentMessage[]>;
+
+	/** Optional stable-envelope queue adapter used instead of the legacy destructive getters. */
+	queueAdapter?: AgentQueueAdapter;
 
 	/**
 	 * Tool execution mode.

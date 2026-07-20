@@ -17,6 +17,14 @@ import type {
 	AgentLoopConfig,
 	AgentLoopTurnUpdate,
 	AgentMessage,
+	AgentQueueApplyContext,
+	AgentQueueDrainSource,
+	AgentQueueEnqueueOptions,
+	AgentQueueIdentity,
+	AgentQueueItem,
+	AgentQueueKind,
+	AgentQueueLifecycleHooks,
+	AgentQueueRunDispositionContext,
 	AgentState,
 	AgentTool,
 	BeforeToolCallContext,
@@ -118,41 +126,55 @@ export interface AgentOptions {
 	transport?: Transport;
 	maxRetryDelayMs?: number;
 	toolExecution?: ToolExecutionMode;
+	queueLifecycleHooks?: AgentQueueLifecycleHooks;
 }
 
 class PendingMessageQueue {
-	private messages: AgentMessage[] = [];
+	private items: AgentQueueItem[] = [];
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
 
-	enqueue(message: AgentMessage): void {
-		this.messages.push(message);
+	enqueue(item: AgentQueueItem): void {
+		this.items.push(item);
 	}
 
 	hasItems(): boolean {
-		return this.messages.length > 0;
+		return this.items.length > 0;
 	}
 
 	drain(): AgentMessage[] {
 		if (this.mode === "all") {
-			const drained = this.messages.slice();
-			this.messages = [];
-			return drained;
+			const drained = this.items.slice();
+			this.items = [];
+			return drained.map((item) => item.message);
 		}
 
-		const first = this.messages[0];
+		const first = this.items[0];
 		if (!first) {
 			return [];
 		}
-		this.messages = this.messages.slice(1);
-		return [first];
+		this.items = this.items.slice(1);
+		return [first.message];
 	}
 
 	clear(): void {
-		this.messages = [];
+		this.items = [];
+	}
+
+	selectAll(): AgentQueueItem[] {
+		return this.items.slice();
+	}
+
+	select(): AgentQueueItem[] {
+		return this.mode === "all" ? this.items.slice() : this.items.slice(0, 1);
+	}
+
+	remove(items: readonly AgentQueueItem[]): void {
+		const ids = new Set(items.map((item) => item.id));
+		this.items = this.items.filter((item) => !ids.has(item.id));
 	}
 }
 
@@ -160,6 +182,11 @@ type ActiveRun = {
 	promise: Promise<void>;
 	resolve: () => void;
 	abortController: AbortController;
+	queueDisposition?: AgentQueueRunDispositionContext;
+	disposition?: AgentQueueRunDispositionContext;
+	dispositionReported?: boolean;
+	settledReported?: boolean;
+	lifecycleHookFailed?: boolean;
 };
 
 /**
@@ -173,6 +200,8 @@ export class Agent {
 	private readonly listeners = new Set<(event: AgentEvent, signal: AbortSignal) => Promise<void> | void>();
 	private readonly steeringQueue: PendingMessageQueue;
 	private readonly followUpQueue: PendingMessageQueue;
+	private readonly queueLifecycleHooks?: AgentQueueLifecycleHooks;
+	private legacyQueueSequence = 0;
 
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	public transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
@@ -221,6 +250,7 @@ export class Agent {
 		this.prepareNextTurnWithContext = options.prepareNextTurnWithContext;
 		this.steeringQueue = new PendingMessageQueue(options.steeringMode ?? "one-at-a-time");
 		this.followUpQueue = new PendingMessageQueue(options.followUpMode ?? "one-at-a-time");
+		this.queueLifecycleHooks = options.queueLifecycleHooks;
 		this.sessionId = options.sessionId;
 		this.thinkingBudgets = options.thinkingBudgets;
 		this.transport = options.transport ?? "auto";
@@ -272,28 +302,75 @@ export class Agent {
 
 	/** Queue a message to be injected after the current assistant turn finishes. */
 	steer(message: AgentMessage): void {
-		this.steeringQueue.enqueue(message);
+		this.assertSynchronousQueueMutationAllowed("steerAsync");
+		this.steeringQueue.enqueue(this.createLegacyQueueItem("steer", message));
 	}
 
 	/** Queue a message to run only after the agent would otherwise stop. */
 	followUp(message: AgentMessage): void {
-		this.followUpQueue.enqueue(message);
+		this.assertSynchronousQueueMutationAllowed("followUpAsync");
+		this.followUpQueue.enqueue(this.createLegacyQueueItem("follow_up", message));
+	}
+
+	/** Queue a message after its durable enqueue hook has completed. */
+	async enqueue<TMetadata = unknown>(
+		message: AgentMessage,
+		options: AgentQueueEnqueueOptions<TMetadata>,
+	): Promise<AgentQueueItem<TMetadata>> {
+		const item: AgentQueueItem<TMetadata> = { message, ...options };
+		await this.queueLifecycleHooks?.onEnqueue({ item }, this.signal);
+		this.queueForKind(options.kind).enqueue(item);
+		return item;
+	}
+
+	/** Asynchronously queue a steering message with a stable host identity. */
+	steerAsync<TMetadata = unknown>(
+		message: AgentMessage,
+		identity: AgentQueueIdentity<TMetadata>,
+	): Promise<AgentQueueItem<TMetadata>> {
+		return this.enqueue(message, { kind: "steer", ...identity });
+	}
+
+	/** Asynchronously queue a follow-up message with a stable host identity. */
+	followUpAsync<TMetadata = unknown>(
+		message: AgentMessage,
+		identity: AgentQueueIdentity<TMetadata>,
+	): Promise<AgentQueueItem<TMetadata>> {
+		return this.enqueue(message, { kind: "follow_up", ...identity });
 	}
 
 	/** Remove all queued steering messages. */
 	clearSteeringQueue(): void {
+		this.assertSynchronousQueueMutationAllowed("clearSteeringQueueAsync");
 		this.steeringQueue.clear();
 	}
 
 	/** Remove all queued follow-up messages. */
 	clearFollowUpQueue(): void {
+		this.assertSynchronousQueueMutationAllowed("clearFollowUpQueueAsync");
 		this.followUpQueue.clear();
 	}
 
 	/** Remove all queued steering and follow-up messages. */
 	clearAllQueues(): void {
-		this.clearSteeringQueue();
-		this.clearFollowUpQueue();
+		this.assertSynchronousQueueMutationAllowed("clearAllQueuesAsync");
+		this.steeringQueue.clear();
+		this.followUpQueue.clear();
+	}
+
+	/** Cancel all pending steering messages after the host confirms cancellation. */
+	clearSteeringQueueAsync(reason?: string): Promise<AgentQueueItem[]> {
+		return this.cancelQueueItems(this.steeringQueue.selectAll(), reason);
+	}
+
+	/** Cancel all pending follow-up messages after the host confirms cancellation. */
+	clearFollowUpQueueAsync(reason?: string): Promise<AgentQueueItem[]> {
+		return this.cancelQueueItems(this.followUpQueue.selectAll(), reason);
+	}
+
+	/** Cancel all pending messages after the host confirms cancellation. */
+	clearAllQueuesAsync(reason?: string): Promise<AgentQueueItem[]> {
+		return this.cancelQueueItems([...this.steeringQueue.selectAll(), ...this.followUpQueue.selectAll()], reason);
 	}
 
 	/** Returns true when either queue still contains pending messages. */
@@ -322,13 +399,49 @@ export class Agent {
 
 	/** Clear transcript state, runtime state, and queued messages. */
 	reset(): void {
+		this.assertSynchronousQueueMutationAllowed("resetAsync");
+		this.resetState();
+		this.followUpQueue.clear();
+		this.steeringQueue.clear();
+	}
+
+	/** Reset state after pending messages have been durably cancelled. */
+	async resetAsync(reason?: string): Promise<void> {
+		await this.clearAllQueuesAsync(reason);
+		this.resetState();
+	}
+
+	private resetState(): void {
 		this._state.messages = [];
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
 		this._state.errorMessage = undefined;
-		this.clearFollowUpQueue();
-		this.clearSteeringQueue();
+	}
+
+	private createLegacyQueueItem(kind: AgentQueueKind, message: AgentMessage): AgentQueueItem {
+		this.legacyQueueSequence += 1;
+		return { id: `legacy-${kind}-${this.legacyQueueSequence}`, kind, message };
+	}
+
+	private queueForKind(kind: AgentQueueKind): PendingMessageQueue {
+		return kind === "steer" ? this.steeringQueue : this.followUpQueue;
+	}
+
+	private async cancelQueueItems(items: AgentQueueItem[], reason?: string): Promise<AgentQueueItem[]> {
+		if (items.length === 0) {
+			return [];
+		}
+		await this.queueLifecycleHooks?.onCancel({ items, reason }, this.signal);
+		this.steeringQueue.remove(items);
+		this.followUpQueue.remove(items);
+		return items;
+	}
+
+	private assertSynchronousQueueMutationAllowed(asyncMethod: string): void {
+		if (this.queueLifecycleHooks) {
+			throw new Error(`Queue lifecycle hooks require ${asyncMethod}().`);
+		}
 	}
 
 	/** Start a new prompt from text, a single message, or a batch of messages. */
@@ -356,6 +469,18 @@ export class Agent {
 		}
 
 		if (lastMessage.role === "assistant") {
+			if (this.queueLifecycleHooks) {
+				const kind = this.steeringQueue.hasItems()
+					? "steer"
+					: this.followUpQueue.hasItems()
+						? "follow_up"
+						: undefined;
+				if (!kind) {
+					throw new Error("Cannot continue from message role: assistant");
+				}
+				await this.runContinuation({ kind, source: "continue_assistant_tail" });
+				return;
+			}
 			const queuedSteering = this.steeringQueue.drain();
 			if (queuedSteering.length > 0) {
 				await this.runPromptMessages(queuedSteering, { skipInitialSteeringPoll: true });
@@ -409,7 +534,10 @@ export class Agent {
 		});
 	}
 
-	private async runContinuation(): Promise<void> {
+	private async runContinuation(initialQueue?: {
+		kind: AgentQueueKind;
+		source: AgentQueueDrainSource;
+	}): Promise<void> {
 		await this.runWithLifecycle(async (signal) => {
 			await runAgentLoopContinue(
 				this.createContextSnapshot(),
@@ -417,6 +545,7 @@ export class Agent {
 				(event) => this.processEvents(event),
 				signal,
 				this.streamFn,
+				initialQueue,
 			);
 		});
 	}
@@ -463,7 +592,51 @@ export class Agent {
 				return this.steeringQueue.drain();
 			},
 			getFollowUpMessages: async () => this.followUpQueue.drain(),
+			queueAdapter: this.queueLifecycleHooks
+				? {
+						hasQueuedItems: (kind) => this.queueForKind(kind).hasItems(),
+						applyQueuedItems: (context) => this.applyQueuedItems(context),
+					}
+				: undefined,
 		};
+	}
+
+	private async applyQueuedItems(context: AgentQueueApplyContext): Promise<number> {
+		const queue = this.queueForKind(context.kind);
+		this.signal?.throwIfAborted();
+		const items = queue.select();
+		if (items.length === 0) {
+			return 0;
+		}
+		const batch = { items, mode: queue.mode, source: context.source } as const;
+		await this.queueLifecycleHooks?.onBeforeDrain(batch, this.signal);
+
+		const contextLength = context.context.messages.length;
+		const newMessagesLength = context.newMessages.length;
+		const messages = items.map((item) => item.message);
+		context.context.messages.push(...messages);
+		context.newMessages.push(...messages);
+		try {
+			await this.queueLifecycleHooks?.onContextApplied({ batch, context: context.context.messages }, this.signal);
+		} catch (error) {
+			context.context.messages.splice(contextLength);
+			context.newMessages.splice(newMessagesLength);
+			throw error;
+		}
+
+		queue.remove(items);
+		for (const message of messages) {
+			await context.emit({ type: "message_start", message });
+			await context.emit({ type: "message_end", message });
+		}
+		if (this.activeRun) {
+			this.activeRun.queueDisposition = { disposition: "context_applied", batch };
+		}
+		await this.queueLifecycleHooks?.onApplied(batch, this.signal);
+		if (this.activeRun) {
+			this.activeRun.queueDisposition = undefined;
+		}
+		return items.length;
 	}
 
 	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
@@ -485,7 +658,19 @@ export class Agent {
 		try {
 			await executor(abortController.signal);
 		} catch (error) {
+			if (this.activeRun?.lifecycleHookFailed) {
+				throw error;
+			}
+			if (this.activeRun && !this.activeRun.queueDisposition) {
+				this.activeRun.queueDisposition = {
+					disposition: abortController.signal.aborted ? "aborted" : "error",
+					error,
+				};
+			}
 			await this.handleRunFailure(error, abortController.signal.aborted);
+			if (this.queueLifecycleHooks) {
+				throw error;
+			}
 		} finally {
 			this.finishRun();
 		}
@@ -525,6 +710,9 @@ export class Agent {
 	 * and `finishRun()` clears runtime-owned state.
 	 */
 	private async processEvents(event: AgentEvent): Promise<void> {
+		if (event.type === "agent_end") {
+			await this.reportRunDisposition(event);
+		}
 		switch (event.type) {
 			case "message_start":
 				this._state.streamingMessage = event.message;
@@ -571,5 +759,51 @@ export class Agent {
 		for (const listener of this.listeners) {
 			await listener(event, signal);
 		}
+		if (event.type === "agent_end") {
+			await this.reportRunSettled();
+		}
+	}
+
+	private async reportRunDisposition(event: Extract<AgentEvent, { type: "agent_end" }>): Promise<void> {
+		const run = this.activeRun;
+		if (!run || run.dispositionReported) {
+			return;
+		}
+		run.dispositionReported = true;
+		run.disposition = run.queueDisposition ?? this.inferRunDisposition(event);
+		if (!this.queueLifecycleHooks) {
+			return;
+		}
+		try {
+			await this.queueLifecycleHooks.onRunDisposition(run.disposition, run.abortController.signal);
+		} catch (error) {
+			run.lifecycleHookFailed = true;
+			throw error;
+		}
+	}
+
+	private async reportRunSettled(): Promise<void> {
+		const run = this.activeRun;
+		if (!run || run.settledReported || !run.disposition || !this.queueLifecycleHooks) {
+			return;
+		}
+		run.settledReported = true;
+		try {
+			await this.queueLifecycleHooks.onSettled(run.disposition, run.abortController.signal);
+		} catch (error) {
+			run.lifecycleHookFailed = true;
+			throw error;
+		}
+	}
+
+	private inferRunDisposition(event: Extract<AgentEvent, { type: "agent_end" }>): AgentQueueRunDispositionContext {
+		for (let index = event.messages.length - 1; index >= 0; index -= 1) {
+			const message = event.messages[index];
+			if (message?.role !== "assistant") continue;
+			if (message.stopReason === "aborted") return { disposition: "aborted" };
+			if (message.stopReason === "error") return { disposition: "error" };
+			break;
+		}
+		return { disposition: "completed" };
 	}
 }

@@ -16,6 +16,8 @@ import type {
 	AgentEvent,
 	AgentLoopConfig,
 	AgentMessage,
+	AgentQueueDrainSource,
+	AgentQueueKind,
 	AgentTool,
 	AgentToolCall,
 	AgentToolResult,
@@ -23,6 +25,11 @@ import type {
 } from "./types.ts";
 
 export type AgentEventSink = (event: AgentEvent) => Promise<void> | void;
+
+export interface PendingQueueApplication {
+	kind: AgentQueueKind;
+	source: AgentQueueDrainSource;
+}
 
 /**
  * Start an agent loop with a new prompt message.
@@ -113,7 +120,10 @@ export async function runAgentLoop(
 		await emit({ type: "message_end", message: prompt });
 	}
 
-	await runLoop(currentContext, newMessages, config, signal, emit, streamFn);
+	await runLoop(currentContext, newMessages, config, signal, emit, streamFn, {
+		kind: "steer",
+		source: "initial_poll",
+	});
 	return newMessages;
 }
 
@@ -123,12 +133,16 @@ export async function runAgentLoopContinue(
 	emit: AgentEventSink,
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
+	initialQueue: PendingQueueApplication = { kind: "steer", source: "continue_existing_context" },
 ): Promise<AgentMessage[]> {
 	if (context.messages.length === 0) {
 		throw new Error("Cannot continue: no messages in context");
 	}
 
-	if (context.messages[context.messages.length - 1].role === "assistant") {
+	if (
+		context.messages[context.messages.length - 1].role === "assistant" &&
+		!config.queueAdapter?.hasQueuedItems(initialQueue.kind)
+	) {
 		throw new Error("Cannot continue from message role: assistant");
 	}
 
@@ -138,7 +152,7 @@ export async function runAgentLoopContinue(
 	await emit({ type: "agent_start" });
 	await emit({ type: "turn_start" });
 
-	await runLoop(currentContext, newMessages, config, signal, emit, streamFn);
+	await runLoop(currentContext, newMessages, config, signal, emit, streamFn, initialQueue);
 	return newMessages;
 }
 
@@ -159,19 +173,21 @@ async function runLoop(
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFn?: StreamFn,
+	initialQueue: PendingQueueApplication = { kind: "steer", source: "initial_poll" },
 ): Promise<void> {
 	let currentContext = initialContext;
 	let config = initialConfig;
 	let firstTurn = true;
-	// Check for steering messages at start (user may have typed while waiting)
-	let pendingMessages: AgentMessage[] = (await config.getSteeringMessages?.()) || [];
+	let pendingQueue = config.queueAdapter?.hasQueuedItems(initialQueue.kind) ? initialQueue : undefined;
+	// Legacy low-level callers keep their existing destructive getter behavior.
+	let pendingMessages: AgentMessage[] = config.queueAdapter ? [] : (await config.getSteeringMessages?.()) || [];
 
 	// Outer loop: continues when queued follow-up messages arrive after agent would stop
 	while (true) {
 		let hasMoreToolCalls = true;
 
 		// Inner loop: process tool calls and steering messages
-		while (hasMoreToolCalls || pendingMessages.length > 0) {
+		while (hasMoreToolCalls || pendingMessages.length > 0 || pendingQueue) {
 			if (!firstTurn) {
 				await emit({ type: "turn_start" });
 			} else {
@@ -179,7 +195,15 @@ async function runLoop(
 			}
 
 			// Process pending messages (inject before next assistant response)
-			if (pendingMessages.length > 0) {
+			if (pendingQueue) {
+				await config.queueAdapter?.applyQueuedItems({
+					...pendingQueue,
+					context: currentContext,
+					newMessages,
+					emit,
+				});
+				pendingQueue = undefined;
+			} else if (pendingMessages.length > 0) {
 				for (const message of pendingMessages) {
 					await emit({ type: "message_start", message });
 					await emit({ type: "message_end", message });
@@ -256,10 +280,23 @@ async function runLoop(
 				return;
 			}
 
-			pendingMessages = (await config.getSteeringMessages?.()) || [];
+			if (config.queueAdapter) {
+				pendingQueue = config.queueAdapter.hasQueuedItems("steer")
+					? { kind: "steer", source: "post_turn" }
+					: undefined;
+			} else {
+				pendingMessages = (await config.getSteeringMessages?.()) || [];
+			}
 		}
 
 		// Agent would stop here. Check for follow-up messages.
+		if (config.queueAdapter) {
+			if (config.queueAdapter.hasQueuedItems("follow_up")) {
+				pendingQueue = { kind: "follow_up", source: "follow_up" };
+				continue;
+			}
+			break;
+		}
 		const followUpMessages = (await config.getFollowUpMessages?.()) || [];
 		if (followUpMessages.length > 0) {
 			// Set as pending so inner loop processes them

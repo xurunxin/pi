@@ -181,6 +181,9 @@ const agent = new Agent({
   // Follow-up mode: "one-at-a-time" (default) or "all"
   followUpMode: "one-at-a-time",
 
+  // Optional awaited durability boundaries for queued messages
+  queueLifecycleHooks: durableQueueHooks,
+
   // Custom stream function (for proxy backends)
   streamFn: streamProxy,
 
@@ -349,6 +352,49 @@ When steering messages are detected after a turn completes:
 3. The LLM responds on the next turn
 
 Follow-up messages are checked only when there are no more tool calls and no steering messages. If any are queued, they are injected and another turn runs.
+
+### Durable Queue Lifecycle
+
+Hosts that persist queue ownership can opt into awaited lifecycle hooks and stable queue-item IDs:
+
+```typescript
+const agent = new Agent({
+  queueLifecycleHooks: {
+    onEnqueue: async ({ item }) => queueStore.insert(item),
+    onBeforeDrain: async (batch) => queueStore.markSelected(batch.items),
+    onContextApplied: async ({ batch, context }) => sessionStore.save(context, batch.items),
+    onApplied: async (batch) => queueStore.markApplied(batch.items),
+    onCancel: async ({ items, reason }) => queueStore.cancel(items, reason),
+    onRunDisposition: async ({ disposition, batch, error }) => {
+      await runStore.recordDisposition({ disposition, batch, error });
+    },
+    onSettled: async ({ disposition }) => runStore.markSettled(disposition),
+  },
+});
+
+await agent.steerAsync(message, {
+  id: "command-42",
+  idempotencyKey: "request-7",
+  payloadDigest: "sha256:...",
+  correlationId: "turn-3",
+  logicalSequence: 42,
+  metadata: { owner: "scheduler" },
+});
+```
+
+Selection is FIFO according to `steeringMode` or `followUpMode`. The agent selects without deleting, awaits `onBeforeDrain`, tentatively adds the selected messages to the context, and awaits `onContextApplied`. It then removes exactly the selected IDs, emits the existing message events, and awaits `onApplied` before provider transport. Enqueues that arrive while `onBeforeDrain` is pending are not added to that selected batch.
+
+Failure boundaries are explicit:
+
+- `onEnqueue` failure leaves the item invisible to the queue.
+- `onBeforeDrain` failure leaves the selected items queued.
+- `onContextApplied` failure rolls back the tentative context and leaves the selected items queued.
+- `onApplied` failure does not requeue items whose context was already committed; the run disposition is `context_applied`.
+- `onCancel` failure leaves every selected item queued.
+
+`onRunDisposition` is awaited before `agent_end`. `onSettled` is awaited after all `agent_end` subscribers and before `prompt()`, `continue()`, and `waitForIdle()` settle. Hook failures propagate to the async caller and are not retried by the agent.
+
+With lifecycle hooks configured, queue mutation must use `enqueue`, `steerAsync`, `followUpAsync`, `clearSteeringQueueAsync`, `clearFollowUpQueueAsync`, `clearAllQueuesAsync`, or `resetAsync`. The legacy synchronous mutation methods throw before changing state. Without lifecycle hooks, all existing synchronous APIs and low-level queue getters keep their historical behavior.
 
 ## Custom Message Types
 
