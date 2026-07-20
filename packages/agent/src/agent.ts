@@ -274,7 +274,6 @@ type ActiveRun<TMetadata> = {
 };
 
 type QueueReservation<TMetadata> = {
-	readonly fingerprint: string;
 	readonly item: AgentQueueItem<TMetadata>;
 	readonly pending?: Promise<AgentQueueItem<TMetadata>>;
 };
@@ -430,14 +429,13 @@ export class Agent<TMetadata = unknown> {
 			);
 		}
 		const item: AgentQueueItem<TMetadata> = { message, ...options };
-		const fingerprint = this.queueFingerprint(item);
 		while (true) {
 			const existing = this.queueReservations.get(item.id);
 			if (existing) {
-				if (existing.fingerprint !== fingerprint) {
+				if (existing.item.kind !== item.kind || existing.item.payloadDigest !== item.payloadDigest) {
 					throw new AgentQueueConflictError(
 						"id_conflict",
-						`Queue item id "${item.id}" is already reserved for different content.`,
+						`Queue item id "${item.id}" is already reserved for a different kind or payload digest.`,
 					);
 				}
 				return existing.pending ? await existing.pending : existing.item;
@@ -455,11 +453,11 @@ export class Agent<TMetadata = unknown> {
 				resolvePending = resolve;
 				rejectPending = reject;
 			});
-			this.queueReservations.set(item.id, { item, fingerprint, pending });
+			this.queueReservations.set(item.id, { item, pending });
 			try {
 				await this.queueLifecycleHooks?.onEnqueue({ item }, this.signal);
 				this.queueForKind(options.kind).enqueue(item);
-				this.queueReservations.set(item.id, { item, fingerprint });
+				this.queueReservations.set(item.id, { item });
 				resolvePending(item);
 				return item;
 			} catch (error) {
@@ -642,17 +640,6 @@ export class Agent<TMetadata = unknown> {
 
 	private deleteQueueReservation(item: AgentQueueItem<TMetadata>): void {
 		if (this.queueReservations.get(item.id)?.item === item) this.queueReservations.delete(item.id);
-	}
-
-	private queueFingerprint(item: AgentQueueItem<TMetadata>): string {
-		return JSON.stringify({
-			kind: item.kind,
-			idempotencyKey: item.idempotencyKey,
-			payloadDigest: item.payloadDigest,
-			correlationId: item.correlationId,
-			logicalSequence: item.logicalSequence,
-			metadata: item.metadata,
-		});
 	}
 
 	private assertSynchronousQueueMutationAllowed(asyncMethod: string): void {

@@ -495,25 +495,84 @@ describe("Agent durable queue lifecycle", () => {
 	it("replays only identical durable ids and rejects conflicts or missing digests", async () => {
 		const enqueued = vi.fn();
 		const agent = new Agent({ queueLifecycleHooks: hooks({ onEnqueue: enqueued }) });
-		const first = await agent.steerAsync(userMessage("same"), {
+		const firstMessage = userMessage("canonical");
+		const cyclicMetadata: { self?: unknown; count: bigint } = { count: 1n };
+		cyclicMetadata.self = cyclicMetadata;
+		const first = await agent.steerAsync(firstMessage, {
 			id: "replay-1",
+			idempotencyKey: "request-original",
 			payloadDigest: "sha256:replay",
 			correlationId: "turn-1",
+			logicalSequence: 1,
+			metadata: cyclicMetadata,
 		});
-		const replay = await agent.steerAsync(userMessage("same"), {
+		const replay = await agent.steerAsync(userMessage("replacement must be ignored"), {
 			id: "replay-1",
+			idempotencyKey: "request-replay",
 			payloadDigest: "sha256:replay",
-			correlationId: "turn-1",
+			correlationId: "turn-2",
+			logicalSequence: 2,
+			metadata: { value: 2n },
 		});
 
 		expect(replay).toBe(first);
+		expect(replay.message).toBe(firstMessage);
+		expect(replay).toMatchObject({
+			idempotencyKey: "request-original",
+			correlationId: "turn-1",
+			logicalSequence: 1,
+			metadata: cyclicMetadata,
+		});
 		expect(enqueued).toHaveBeenCalledTimes(1);
 		await expect(
 			agent.steerAsync(userMessage("different"), { id: "replay-1", payloadDigest: "sha256:different" }),
 		).rejects.toMatchObject({ code: "id_conflict" } satisfies Partial<AgentQueueConflictError>);
+		await expect(
+			agent.followUpAsync(userMessage("different kind"), {
+				id: "replay-1",
+				payloadDigest: "sha256:replay",
+			}),
+		).rejects.toMatchObject({ code: "id_conflict" } satisfies Partial<AgentQueueConflictError>);
 		await expect(agent.steerAsync(userMessage("missing"), { id: "missing-digest" })).rejects.toMatchObject({
 			code: "missing_payload_digest",
 		} satisfies Partial<AgentQueueConflictError>);
+		for (const payloadDigest of ["", "   "]) {
+			await expect(
+				agent.steerAsync(userMessage("empty"), { id: `empty-${payloadDigest.length}`, payloadDigest }),
+			).rejects.toMatchObject({ code: "missing_payload_digest" } satisfies Partial<AgentQueueConflictError>);
+		}
+	});
+
+	it("compares payload digests as raw strings without traversing metadata", async () => {
+		const enqueued = vi.fn();
+		const agent = new Agent({ queueLifecycleHooks: hooks({ onEnqueue: enqueued }) });
+		const first = await agent.steerAsync(userMessage("first"), {
+			id: "raw-digest",
+			payloadDigest: " sha256:payload ",
+			metadata: new Map([["first", new Set([1n])]]),
+		});
+
+		await expect(
+			agent.steerAsync(userMessage("same identity"), {
+				id: "raw-digest",
+				payloadDigest: " sha256:payload ",
+				metadata: { first: 1, second: 2 },
+			}),
+		).resolves.toBe(first);
+		await expect(
+			agent.steerAsync(userMessage("same identity, reordered metadata"), {
+				id: "raw-digest",
+				payloadDigest: " sha256:payload ",
+				metadata: { second: 2, first: 1 },
+			}),
+		).resolves.toBe(first);
+		await expect(
+			agent.steerAsync(userMessage("trimmed digest differs"), {
+				id: "raw-digest",
+				payloadDigest: "sha256:payload",
+			}),
+		).rejects.toMatchObject({ code: "id_conflict" } satisfies Partial<AgentQueueConflictError>);
+		expect(enqueued).toHaveBeenCalledTimes(1);
 	});
 
 	it("rechecks abort after onBeforeDrain and retains the claimed work", async () => {
