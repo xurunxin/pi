@@ -262,9 +262,8 @@ class PendingMessageQueue<TMetadata = unknown> {
 }
 
 type ActiveRun<TMetadata> = {
-	promise: Promise<void>;
-	resolve: () => void;
-	reject: (error: unknown) => void;
+	completion: Promise<InternalOutcome<void>>;
+	complete: (outcome: InternalOutcome<void>) => void;
 	abortController: AbortController;
 	queueDisposition?: AgentQueueRunDispositionContext<TMetadata>;
 	disposition?: AgentQueueRunDispositionContext<TMetadata>;
@@ -275,10 +274,15 @@ type ActiveRun<TMetadata> = {
 
 type QueueReservation<TMetadata> = {
 	readonly item: AgentQueueItem<TMetadata>;
-	readonly pending?: Promise<AgentQueueItem<TMetadata>>;
+	readonly pending?: Promise<InternalOutcome<AgentQueueItem<TMetadata>>>;
 };
 
-type RunOutcome = { readonly ok: true } | { readonly ok: false; readonly reason: unknown };
+type InternalOutcome<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: unknown };
+
+function unwrapInternalOutcome<T>(outcome: InternalOutcome<T>): T {
+	if (!outcome.ok) throw outcome.reason;
+	return outcome.value;
+}
 
 export class AgentQueueConflictError extends Error {
 	readonly code: "missing_payload_digest" | "id_conflict";
@@ -329,7 +333,7 @@ export class Agent<TMetadata = unknown> {
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
 	private activeRun?: ActiveRun<TMetadata>;
-	private lastRunOutcome: Promise<void> = Promise.resolve();
+	private lastRunOutcome: Promise<InternalOutcome<void>> = Promise.resolve({ ok: true, value: undefined });
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
 	/** Optional per-level thinking token budgets forwarded to the stream function. */
@@ -438,7 +442,7 @@ export class Agent<TMetadata = unknown> {
 						`Queue item id "${item.id}" is already reserved for a different kind or payload digest.`,
 					);
 				}
-				return existing.pending ? await existing.pending : existing.item;
+				return existing.pending ? unwrapInternalOutcome(await existing.pending) : existing.item;
 			}
 
 			const resetBarrier = this.resetAdmissionBarrier;
@@ -447,25 +451,22 @@ export class Agent<TMetadata = unknown> {
 				continue;
 			}
 
-			let resolvePending!: (queued: AgentQueueItem<TMetadata>) => void;
-			let rejectPending!: (error: unknown) => void;
-			const pending = new Promise<AgentQueueItem<TMetadata>>((resolve, reject) => {
-				resolvePending = resolve;
-				rejectPending = reject;
+			let completePending!: (outcome: InternalOutcome<AgentQueueItem<TMetadata>>) => void;
+			const pending = new Promise<InternalOutcome<AgentQueueItem<TMetadata>>>((resolve) => {
+				completePending = resolve;
 			});
 			this.queueReservations.set(item.id, { item, pending });
 			try {
 				await this.queueLifecycleHooks?.onEnqueue({ item }, this.signal);
 				this.queueForKind(options.kind).enqueue(item);
 				this.queueReservations.set(item.id, { item });
-				resolvePending(item);
+				completePending({ ok: true, value: item });
 				return item;
 			} catch (error) {
 				if (this.queueReservations.get(item.id)?.pending === pending) {
 					this.queueReservations.delete(item.id);
 				}
-				rejectPending(error);
-				void pending.catch(() => {});
+				completePending({ ok: false, reason: error });
 				throw error;
 			}
 		}
@@ -535,8 +536,9 @@ export class Agent<TMetadata = unknown> {
 	 *
 	 * This resolves after `agent_end` listeners settle.
 	 */
-	waitForIdle(): Promise<void> {
-		return this.activeRun?.promise ?? this.lastRunOutcome;
+	async waitForIdle(): Promise<void> {
+		const outcome = await (this.activeRun?.completion ?? this.lastRunOutcome);
+		if (this.queueLifecycleHooks && !outcome.ok) throw outcome.reason;
 	}
 
 	/** Clear transcript state, runtime state, and queued messages. */
@@ -569,7 +571,7 @@ export class Agent<TMetadata = unknown> {
 		const pendingAdmissions = [...this.queueReservations.values()].flatMap((reservation) =>
 			reservation.pending ? [reservation.pending] : [],
 		);
-		await Promise.allSettled(pendingAdmissions);
+		await Promise.all(pendingAdmissions);
 		await this.cancelAllQueuesForReset(reason);
 		this.resetState();
 		this.queueReservations.clear();
@@ -897,21 +899,18 @@ export class Agent<TMetadata = unknown> {
 		}
 
 		const abortController = new AbortController();
-		let resolvePromise = () => {};
-		let rejectPromise: (error: unknown) => void = () => {};
-		const promise = new Promise<void>((resolve, reject) => {
-			resolvePromise = resolve;
-			rejectPromise = reject;
+		let completeRun: (outcome: InternalOutcome<void>) => void = () => {};
+		const completion = new Promise<InternalOutcome<void>>((resolve) => {
+			completeRun = resolve;
 		});
-		void promise.catch(() => {});
-		this.activeRun = { promise, resolve: resolvePromise, reject: rejectPromise, abortController };
-		this.lastRunOutcome = promise;
+		this.activeRun = { completion, complete: completeRun, abortController };
+		this.lastRunOutcome = completion;
 
 		this._state.isStreaming = true;
 		this._state.streamingMessage = undefined;
 		this._state.errorMessage = undefined;
 
-		let outcome: RunOutcome = { ok: true };
+		let outcome: InternalOutcome<void> = { ok: true, value: undefined };
 		try {
 			await executor(abortController.signal);
 		} catch (error) {
@@ -925,7 +924,7 @@ export class Agent<TMetadata = unknown> {
 			try {
 				await this.handleRunFailure(error, abortController.signal.aborted);
 			} catch (synthesisError) {
-				const synthesisOutcome: RunOutcome = { ok: false, reason: synthesisError };
+				const synthesisOutcome: InternalOutcome<void> = { ok: false, reason: synthesisError };
 				if (outcome.ok) outcome = synthesisOutcome;
 			}
 		} finally {
@@ -954,10 +953,10 @@ export class Agent<TMetadata = unknown> {
 		await this.processEvents({ type: "agent_end", messages: [failureMessage] });
 	}
 
-	private async finalizeRunLifecycle(runOutcome: RunOutcome): Promise<RunOutcome> {
+	private async finalizeRunLifecycle(runOutcome: InternalOutcome<void>): Promise<InternalOutcome<void>> {
 		const run = this.activeRun;
-		if (!run || !this.queueLifecycleHooks) return { ok: true };
-		let outcome: RunOutcome = { ok: true };
+		if (!run || !this.queueLifecycleHooks) return { ok: true, value: undefined };
+		let outcome: InternalOutcome<void> = { ok: true, value: undefined };
 		try {
 			if (!run.disposition) {
 				run.disposition =
@@ -986,17 +985,13 @@ export class Agent<TMetadata = unknown> {
 		return outcome;
 	}
 
-	private finishRun(outcome: RunOutcome): void {
+	private finishRun(outcome: InternalOutcome<void>): void {
 		const run = this.activeRun;
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
 		for (const item of run?.appliedItems ?? []) this.deleteQueueReservation(item);
-		if (this.queueLifecycleHooks && !outcome.ok) {
-			run?.reject(outcome.reason);
-		} else {
-			run?.resolve();
-		}
+		run?.complete(outcome);
 		this.activeRun = undefined;
 	}
 

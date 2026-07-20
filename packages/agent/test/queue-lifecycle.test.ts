@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { type AssistantMessage, type AssistantMessageEvent, EventStream } from "@earendil-works/pi-ai/compat";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -134,6 +135,128 @@ describe("Agent durable queue lifecycle", () => {
 			}),
 		).rejects.toBe(failure);
 		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it.each([undefined, null, 0, false, ""])(
+		"fans out exact falsy admission failure %# and permits a fresh retry",
+		async (reason) => {
+			const enqueueGate = deferred();
+			const enqueueEntered = deferred();
+			const unhandledRejections: unknown[] = [];
+			const onUnhandledRejection = (error: unknown) => unhandledRejections.push(error);
+			let rejectAdmission = true;
+			const onEnqueue = vi.fn(async () => {
+				enqueueEntered.resolve();
+				await enqueueGate.promise;
+				if (rejectAdmission) return await Promise.reject(reason);
+			});
+			const agent = new Agent({ queueLifecycleHooks: hooks({ onEnqueue }) });
+
+			process.on("unhandledRejection", onUnhandledRejection);
+			try {
+				const identity = { id: "shared-failure", payloadDigest: "sha256:shared-failure" };
+				const callers = [
+					agent.steerAsync(userMessage("canonical"), identity),
+					agent.steerAsync(userMessage("replay one"), identity),
+					agent.steerAsync(userMessage("replay two"), identity),
+				];
+				const resultsPromise = Promise.allSettled(callers);
+				await enqueueEntered.promise;
+				enqueueGate.resolve();
+				const results = await resultsPromise;
+
+				expect(results).toEqual([
+					{ status: "rejected", reason },
+					{ status: "rejected", reason },
+					{ status: "rejected", reason },
+				]);
+				expect(onEnqueue).toHaveBeenCalledTimes(1);
+				expect(agent.hasQueuedMessages()).toBe(false);
+
+				rejectAdmission = false;
+				await expect(agent.steerAsync(userMessage("fresh"), identity)).resolves.toMatchObject({
+					message: expect.objectContaining({ content: "fresh" }),
+				});
+				expect(onEnqueue).toHaveBeenCalledTimes(2);
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(unhandledRejections).toEqual([]);
+				await agent.clearSteeringQueueAsync();
+			} finally {
+				process.off("unhandledRejection", onUnhandledRejection);
+			}
+		},
+	);
+
+	it("does not create a private unhandled rejection for an observed admission failure", async () => {
+		const failure = new Error("enqueue unavailable");
+		const unhandledRejections: unknown[] = [];
+		const onUnhandledRejection = (error: unknown) => unhandledRejections.push(error);
+		const agent = new Agent({ queueLifecycleHooks: hooks({ onEnqueue: () => Promise.reject(failure) }) });
+
+		process.on("unhandledRejection", onUnhandledRejection);
+		try {
+			await expect(
+				agent.steerAsync(userMessage("failed"), {
+					id: "observed-failure",
+					payloadDigest: "sha256:observed-failure",
+				}),
+			).rejects.toBe(failure);
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(unhandledRejections).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandledRejection);
+		}
+	});
+
+	it("returns the first canonical item to concurrent successful admission callers", async () => {
+		const enqueueGate = deferred();
+		const enqueueEntered = deferred();
+		const onEnqueue = vi.fn(async () => {
+			enqueueEntered.resolve();
+			await enqueueGate.promise;
+		});
+		const agent = new Agent({ queueLifecycleHooks: hooks({ onEnqueue }) });
+		const identity = { id: "shared-success", payloadDigest: "sha256:shared-success" };
+		const first = agent.steerAsync(userMessage("canonical"), identity);
+		await enqueueEntered.promise;
+		const replayOne = agent.steerAsync(userMessage("replay one"), identity);
+		const replayTwo = agent.steerAsync(userMessage("replay two"), identity);
+
+		enqueueGate.resolve();
+		const canonical = await first;
+		await expect(replayOne).resolves.toBe(canonical);
+		await expect(replayTwo).resolves.toBe(canonical);
+		expect(onEnqueue).toHaveBeenCalledTimes(1);
+		await agent.clearSteeringQueueAsync();
+	});
+
+	it("lets reset await a failed pending admission without unwrapping its outcome", async () => {
+		const enqueueGate = deferred();
+		const enqueueEntered = deferred();
+		const failure = new Error("pending admission failed");
+		let rejectAdmission = true;
+		const agent = new Agent({
+			queueLifecycleHooks: hooks({
+				onEnqueue: async () => {
+					enqueueEntered.resolve();
+					await enqueueGate.promise;
+					if (rejectAdmission) throw failure;
+				},
+			}),
+		});
+		const identity = { id: "pending-reset-failure", payloadDigest: "sha256:pending-reset-failure" };
+		const admission = agent.steerAsync(userMessage("failed"), identity);
+		await enqueueEntered.promise;
+		const reset = agent.resetAsync();
+
+		enqueueGate.resolve();
+		await expect(admission).rejects.toBe(failure);
+		await expect(reset).resolves.toBeUndefined();
+		rejectAdmission = false;
+		await expect(agent.steerAsync(userMessage("fresh epoch"), identity)).resolves.toMatchObject({
+			message: expect.objectContaining({ content: "fresh epoch" }),
+		});
+		await agent.clearSteeringQueueAsync();
 	});
 
 	it("preserves intentionally distinct ids for identical payloads", async () => {
@@ -731,7 +854,29 @@ describe("Agent durable queue lifecycle", () => {
 
 			await expect(prompt).rejects.toBe(reason);
 			await expect(idle).rejects.toBe(reason);
+			await expect(agent.waitForIdle()).rejects.toBe(reason);
 			expect(agent.state.isStreaming).toBe(false);
+		},
+	);
+
+	it.each([undefined, null, 0, false, ""])(
+		"does not create a private unhandled rejection for falsy run failure %# without an idle waiter",
+		async (reason) => {
+			const unhandledRejections: unknown[] = [];
+			const onUnhandledRejection = (error: unknown) => unhandledRejections.push(error);
+			const agent = new Agent({
+				streamFn: () => Promise.reject(reason),
+				queueLifecycleHooks: hooks(),
+			});
+
+			process.on("unhandledRejection", onUnhandledRejection);
+			try {
+				await expect(agent.prompt("initial")).rejects.toBe(reason);
+				await new Promise((resolve) => setTimeout(resolve, 0));
+				expect(unhandledRejections).toEqual([]);
+			} finally {
+				process.off("unhandledRejection", onUnhandledRejection);
+			}
 		},
 	);
 
@@ -751,6 +896,7 @@ describe("Agent durable queue lifecycle", () => {
 			const idle = agent.waitForIdle();
 			await expect(prompt).rejects.toBe(reason);
 			await expect(idle).rejects.toBe(reason);
+			await expect(agent.waitForIdle()).rejects.toBe(reason);
 			expect(settled).toHaveBeenCalledTimes(1);
 		},
 	);
@@ -782,6 +928,51 @@ describe("Agent durable queue lifecycle", () => {
 		await expect(idle).rejects.toBe(primary);
 		expect(disposition).toHaveBeenCalledTimes(1);
 		expect(settled).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([undefined, null, 0, false, ""])(
+		"keeps exact falsy primary failure %# ahead of later lifecycle failures",
+		async (reason) => {
+			const disposition = vi.fn(() => Promise.reject(new Error("disposition failed")));
+			const settled = vi.fn(() => Promise.reject(new Error("settled failed")));
+			const agent = new Agent({
+				streamFn: () => Promise.reject(reason),
+				queueLifecycleHooks: hooks({ onRunDisposition: disposition, onSettled: settled }),
+			});
+			agent.subscribe((event) => {
+				if (
+					event.type === "message_start" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "error"
+				) {
+					throw new Error("synthesis failed");
+				}
+			});
+
+			const prompt = agent.prompt("initial");
+			const idle = agent.waitForIdle();
+			await expect(prompt).rejects.toBe(reason);
+			await expect(idle).rejects.toBe(reason);
+			await expect(agent.waitForIdle()).rejects.toBe(reason);
+			expect(disposition).toHaveBeenCalledTimes(1);
+			expect(settled).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("contains no silent catch in durable-queue branch production sources", () => {
+		const changedSources = ["agent.ts", "agent-loop.ts", "types.ts"];
+		const forbidden = [
+			/\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/g,
+			/\.catch\s*\(\s*(?:async\s+)?(?:\([^)]*\)|[\w$]+)\s*=>\s*\{\s*\}\s*\)/g,
+			/\.catch\s*\(\s*(?:async\s+)?(?:\([^)]*\)|[\w$]+)\s*=>\s*(?:undefined|null|void\b[^)]*)\)/g,
+			/\.catch\s*\(\s*(?:async\s+)?(?:\([^)]*\)|[\w$]+)\s*=>\s*\{\s*return\s+(?:undefined|null|void\b[^;]*);?\s*\}\s*\)/g,
+		];
+		const violations = changedSources.flatMap((file) => {
+			const source = readFileSync(new URL(`../src/${file}`, import.meta.url), "utf8");
+			return forbidden.flatMap((pattern) => [...source.matchAll(pattern)].map((match) => `${file}: ${match[0]}`));
+		});
+
+		expect(violations).toEqual([]);
 	});
 
 	it.each(["message_start", "message_end", "onApplied"] as const)(
