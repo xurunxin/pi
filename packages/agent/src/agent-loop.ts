@@ -35,10 +35,10 @@ export interface PendingQueueApplication {
  * Start an agent loop with a new prompt message.
  * The prompt is added to the context and events are emitted for it.
  */
-export function agentLoop(
+export function agentLoop<TMetadata = unknown>(
 	prompts: AgentMessage[],
 	context: AgentContext,
-	config: AgentLoopConfig,
+	config: AgentLoopConfig<TMetadata>,
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
 ): EventStream<AgentEvent, AgentMessage[]> {
@@ -68,9 +68,9 @@ export function agentLoop(
  * via `convertToLlm`. If it doesn't, the LLM provider will reject the request.
  * This cannot be validated here since `convertToLlm` is only called once per turn.
  */
-export function agentLoopContinue(
+export function agentLoopContinue<TMetadata = unknown>(
 	context: AgentContext,
-	config: AgentLoopConfig,
+	config: AgentLoopConfig<TMetadata>,
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
 ): EventStream<AgentEvent, AgentMessage[]> {
@@ -99,10 +99,10 @@ export function agentLoopContinue(
 	return stream;
 }
 
-export async function runAgentLoop(
+export async function runAgentLoop<TMetadata = unknown>(
 	prompts: AgentMessage[],
 	context: AgentContext,
-	config: AgentLoopConfig,
+	config: AgentLoopConfig<TMetadata>,
 	emit: AgentEventSink,
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
@@ -127,9 +127,9 @@ export async function runAgentLoop(
 	return newMessages;
 }
 
-export async function runAgentLoopContinue(
+export async function runAgentLoopContinue<TMetadata = unknown>(
 	context: AgentContext,
-	config: AgentLoopConfig,
+	config: AgentLoopConfig<TMetadata>,
 	emit: AgentEventSink,
 	signal?: AbortSignal,
 	streamFn?: StreamFn,
@@ -166,10 +166,10 @@ function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
 /**
  * Main loop logic shared by agentLoop and agentLoopContinue.
  */
-async function runLoop(
+async function runLoop<TMetadata>(
 	initialContext: AgentContext,
 	newMessages: AgentMessage[],
-	initialConfig: AgentLoopConfig,
+	initialConfig: AgentLoopConfig<TMetadata>,
 	signal: AbortSignal | undefined,
 	emit: AgentEventSink,
 	streamFn?: StreamFn,

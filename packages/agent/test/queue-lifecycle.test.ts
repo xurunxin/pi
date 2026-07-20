@@ -1,6 +1,12 @@
 import { type AssistantMessage, type AssistantMessageEvent, EventStream } from "@earendil-works/pi-ai/compat";
 import { describe, expect, it, vi } from "vitest";
-import { Agent, type AgentMessage, type AgentQueueItem, type AgentQueueLifecycleHooks } from "../src/index.ts";
+import {
+	Agent,
+	type AgentMessage,
+	type AgentQueueConflictError,
+	type AgentQueueItem,
+	type AgentQueueLifecycleHooks,
+} from "../src/index.ts";
 
 function userMessage(text: string): AgentMessage {
 	return { role: "user", content: text, timestamp: Date.now() };
@@ -153,8 +159,8 @@ describe("Agent durable queue lifecycle", () => {
 				},
 			}),
 		});
-		await agent.steerAsync(userMessage("a"), { id: "steer-a" });
-		await agent.followUpAsync(userMessage("b"), { id: "follow-b" });
+		await agent.steerAsync(userMessage("a"), { id: "steer-a", payloadDigest: "sha256:steer-a" });
+		await agent.followUpAsync(userMessage("b"), { id: "follow-b", payloadDigest: "sha256:follow-b" });
 
 		await expect(agent.clearSteeringQueueAsync("operator clear")).resolves.toMatchObject([{ id: "steer-a" }]);
 		expect(cancelled).toEqual([["steer-a"]]);
@@ -165,7 +171,7 @@ describe("Agent durable queue lifecycle", () => {
 		const agent = new Agent({
 			queueLifecycleHooks: hooks({ onCancel: () => Promise.reject(new Error("cancel unavailable")) }),
 		});
-		await agent.steerAsync(userMessage("a"), { id: "steer-a" });
+		await agent.steerAsync(userMessage("a"), { id: "steer-a", payloadDigest: "sha256:steer-a" });
 
 		await expect(agent.clearSteeringQueueAsync()).rejects.toThrow("cancel unavailable");
 		expect(agent.hasQueuedMessages()).toBe(true);
@@ -218,7 +224,7 @@ describe("Agent durable queue lifecycle", () => {
 				order.push("message_end");
 			}
 		});
-		await agent.steerAsync(userMessage("queued"), { id: "queued-1" });
+		await agent.steerAsync(userMessage("queued"), { id: "queued-1", payloadDigest: "sha256:queued-1" });
 
 		await agent.prompt("initial");
 
@@ -234,7 +240,7 @@ describe("Agent durable queue lifecycle", () => {
 				onContextApplied: () => Promise.reject(new Error("context store unavailable")),
 			}),
 		});
-		await agent.steerAsync(userMessage("queued"), { id: "queued-1" });
+		await agent.steerAsync(userMessage("queued"), { id: "queued-1", payloadDigest: "sha256:queued-1" });
 
 		await expect(agent.prompt("initial")).rejects.toThrow("context store unavailable");
 
@@ -255,7 +261,7 @@ describe("Agent durable queue lifecycle", () => {
 				},
 			}),
 		});
-		await agent.steerAsync(userMessage("queued"), { id: "queued-1" });
+		await agent.steerAsync(userMessage("queued"), { id: "queued-1", payloadDigest: "sha256:queued-1" });
 
 		await expect(agent.prompt("initial")).rejects.toThrow("applied receipt unavailable");
 
@@ -309,7 +315,7 @@ describe("Agent durable queue lifecycle", () => {
 			}),
 		});
 		agent.state.messages = [userMessage("initial"), assistantMessage("response")];
-		await agent.followUpAsync(userMessage("queued"), { id: "follow-1" });
+		await agent.followUpAsync(userMessage("queued"), { id: "follow-1", payloadDigest: "sha256:follow-1" });
 
 		await agent.continue();
 
@@ -334,11 +340,11 @@ describe("Agent durable queue lifecycle", () => {
 				},
 			}),
 		});
-		await agent.steerAsync(userMessage("first"), { id: "queued-1" });
+		await agent.steerAsync(userMessage("first"), { id: "queued-1", payloadDigest: "sha256:queued-1" });
 
 		const prompt = agent.prompt("initial");
 		await selected.promise;
-		await agent.steerAsync(userMessage("second"), { id: "queued-2" });
+		await agent.steerAsync(userMessage("second"), { id: "queued-2", payloadDigest: "sha256:queued-2" });
 		release.resolve();
 		await prompt;
 
@@ -366,7 +372,7 @@ describe("Agent durable queue lifecycle", () => {
 				await releaseTurn.promise;
 			}
 		});
-		await agent.steerAsync(userMessage("queued"), { id: "queued-1" });
+		await agent.steerAsync(userMessage("queued"), { id: "queued-1", payloadDigest: "sha256:queued-1" });
 
 		const prompt = agent.prompt("initial");
 		await turnStarted.promise;
@@ -388,7 +394,10 @@ describe("Agent durable queue lifecycle", () => {
 			prepareNextTurn: async () => {
 				if (!addedPostTurnSteering) {
 					addedPostTurnSteering = true;
-					await postTurnAgent.steerAsync(userMessage("post-turn"), { id: "post-turn-1" });
+					await postTurnAgent.steerAsync(userMessage("post-turn"), {
+						id: "post-turn-1",
+						payloadDigest: "sha256:post-turn-1",
+					});
 				}
 				return undefined;
 			},
@@ -409,7 +418,10 @@ describe("Agent durable queue lifecycle", () => {
 				},
 			}),
 		});
-		await followUpAgent.followUpAsync(userMessage("follow-up"), { id: "follow-up-1" });
+		await followUpAgent.followUpAsync(userMessage("follow-up"), {
+			id: "follow-up-1",
+			payloadDigest: "sha256:follow-up-1",
+		});
 		await followUpAgent.prompt("initial");
 
 		const continueSources: string[] = [];
@@ -422,11 +434,216 @@ describe("Agent durable queue lifecycle", () => {
 			}),
 		});
 		continueAgent.state.messages = [userMessage("existing")];
-		await continueAgent.steerAsync(userMessage("continue"), { id: "continue-1" });
+		await continueAgent.steerAsync(userMessage("continue"), { id: "continue-1", payloadDigest: "sha256:continue-1" });
 		await continueAgent.continue();
 
 		expect(postTurnSources).toEqual(["post_turn"]);
 		expect(followUpSources).toEqual(["follow_up"]);
 		expect(continueSources).toEqual(["continue_existing_context"]);
+	});
+
+	it("claims a drain before awaiting and excludes concurrent cancellation", async () => {
+		const beforeDrain = deferred();
+		const entered = deferred();
+		const provider = vi.fn();
+		const agent = new Agent({
+			streamFn: successfulStream(provider),
+			queueLifecycleHooks: hooks({
+				onBeforeDrain: async () => {
+					entered.resolve();
+					await beforeDrain.promise;
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("queued"), { id: "claim-1", payloadDigest: "sha256:claim-1" });
+
+		const prompt = agent.prompt("initial");
+		await entered.promise;
+		await expect(agent.clearSteeringQueueAsync("operator clear")).resolves.toEqual([]);
+		beforeDrain.resolve();
+		await prompt;
+
+		expect(provider).toHaveBeenCalledTimes(1);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("claims cancellation before awaiting so only one concurrent cancel owns the item", async () => {
+		const cancelGate = deferred();
+		const entered = deferred();
+		const agent = new Agent({
+			queueLifecycleHooks: hooks({
+				onCancel: async () => {
+					entered.resolve();
+					await cancelGate.promise;
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("queued"), { id: "cancel-1", payloadDigest: "sha256:cancel-1" });
+
+		const first = agent.clearSteeringQueueAsync();
+		await entered.promise;
+		await expect(agent.clearSteeringQueueAsync()).resolves.toEqual([]);
+		cancelGate.resolve();
+		await expect(first).resolves.toMatchObject([{ id: "cancel-1" }]);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("replays only identical durable ids and rejects conflicts or missing digests", async () => {
+		const enqueued = vi.fn();
+		const agent = new Agent({ queueLifecycleHooks: hooks({ onEnqueue: enqueued }) });
+		const first = await agent.steerAsync(userMessage("same"), {
+			id: "replay-1",
+			payloadDigest: "sha256:replay",
+			correlationId: "turn-1",
+		});
+		const replay = await agent.steerAsync(userMessage("same"), {
+			id: "replay-1",
+			payloadDigest: "sha256:replay",
+			correlationId: "turn-1",
+		});
+
+		expect(replay).toBe(first);
+		expect(enqueued).toHaveBeenCalledTimes(1);
+		await expect(
+			agent.steerAsync(userMessage("different"), { id: "replay-1", payloadDigest: "sha256:different" }),
+		).rejects.toMatchObject({ code: "id_conflict" } satisfies Partial<AgentQueueConflictError>);
+		await expect(agent.steerAsync(userMessage("missing"), { id: "missing-digest" })).rejects.toMatchObject({
+			code: "missing_payload_digest",
+		} satisfies Partial<AgentQueueConflictError>);
+	});
+
+	it("rechecks abort after onBeforeDrain and retains the claimed work", async () => {
+		const beforeDrain = deferred();
+		const entered = deferred();
+		const provider = vi.fn();
+		const agent = new Agent({
+			streamFn: successfulStream(provider),
+			queueLifecycleHooks: hooks({
+				onBeforeDrain: async () => {
+					entered.resolve();
+					await beforeDrain.promise;
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("queued"), { id: "abort-1", payloadDigest: "sha256:abort-1" });
+
+		const prompt = agent.prompt("initial");
+		await entered.promise;
+		agent.abort();
+		beforeDrain.resolve();
+		await expect(prompt).rejects.toThrow();
+		expect(provider).not.toHaveBeenCalled();
+		expect(agent.hasQueuedMessages()).toBe(true);
+	});
+
+	it("keeps context_applied authoritative when a queue message listener fails", async () => {
+		const dispositions: string[] = [];
+		const settled: string[] = [];
+		const listenerFailure = new Error("queue observer failed");
+		const agent = new Agent({
+			streamFn: successfulStream(),
+			queueLifecycleHooks: hooks({
+				onRunDisposition: ({ disposition }) => {
+					dispositions.push(disposition);
+				},
+				onSettled: ({ disposition }) => {
+					settled.push(disposition);
+				},
+			}),
+		});
+		agent.subscribe((event) => {
+			if (event.type === "message_start" && event.message.role === "user" && event.message.content === "queued") {
+				throw listenerFailure;
+			}
+		});
+		await agent.steerAsync(userMessage("queued"), { id: "observer-1", payloadDigest: "sha256:observer-1" });
+
+		await expect(agent.prompt("initial")).rejects.toBe(listenerFailure);
+		expect(agent.hasQueuedMessages()).toBe(false);
+		expect(dispositions).toEqual(["context_applied"]);
+		expect(settled).toEqual(["context_applied"]);
+	});
+
+	it("runs settled in finally and gives waitForIdle the same hook failure", async () => {
+		const appliedGate = deferred();
+		const appliedEntered = deferred();
+		const hookFailure = new Error("applied receipt unavailable");
+		const settled: string[] = [];
+		const agent = new Agent({
+			streamFn: successfulStream(),
+			queueLifecycleHooks: hooks({
+				onApplied: async () => {
+					appliedEntered.resolve();
+					await appliedGate.promise;
+					throw hookFailure;
+				},
+				onRunDisposition: () => Promise.reject(new Error("disposition observer failed")),
+				onSettled: ({ disposition }) => {
+					settled.push(disposition);
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("queued"), { id: "settled-1", payloadDigest: "sha256:settled-1" });
+
+		const prompt = agent.prompt("initial");
+		await appliedEntered.promise;
+		const idle = agent.waitForIdle();
+		appliedGate.resolve();
+		await expect(prompt).rejects.toBe(hookFailure);
+		await expect(idle).rejects.toBe(hookFailure);
+		expect(settled).toEqual(["context_applied"]);
+	});
+
+	it("cancels durably before reset and preserves FIFO batches with steering priority", async () => {
+		const cancelled: string[][] = [];
+		const batches: string[][] = [];
+		const agent = new Agent({
+			streamFn: successfulStream(),
+			steeringMode: "all",
+			followUpMode: "all",
+			queueLifecycleHooks: hooks({
+				onBeforeDrain: ({ items }) => {
+					batches.push(items.map((item) => item.id));
+				},
+				onCancel: ({ items }) => {
+					cancelled.push(items.map((item) => item.id));
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("steer first"), { id: "fifo-s1", payloadDigest: "sha256:fifo-s1" });
+		await agent.steerAsync(userMessage("steer second"), { id: "fifo-s2", payloadDigest: "sha256:fifo-s2" });
+		await agent.followUpAsync(userMessage("follow up"), { id: "fifo-f1", payloadDigest: "sha256:fifo-f1" });
+
+		await agent.prompt("initial");
+		expect(batches).toEqual([["fifo-s1", "fifo-s2"], ["fifo-f1"]]);
+
+		await agent.steerAsync(userMessage("reset"), { id: "reset-1", payloadDigest: "sha256:reset-1" });
+		await agent.resetAsync("operator reset");
+		expect(cancelled).toEqual([["reset-1"]]);
+		expect(agent.hasQueuedMessages()).toBe(false);
+		expect(agent.state.messages).toEqual([]);
+	});
+
+	it("reports an error disposition and settles when provider failure synthesizes an agent end", async () => {
+		const dispositions: string[] = [];
+		const settled: string[] = [];
+		const providerFailure = new Error("provider unavailable");
+		const agent = new Agent({
+			streamFn: () => {
+				throw providerFailure;
+			},
+			queueLifecycleHooks: hooks({
+				onRunDisposition: ({ disposition }) => {
+					dispositions.push(disposition);
+				},
+				onSettled: ({ disposition }) => {
+					settled.push(disposition);
+				},
+			}),
+		});
+
+		await expect(agent.prompt("initial")).rejects.toBe(providerFailure);
+		expect(dispositions).toEqual(["error"]);
+		expect(settled).toEqual(["error"]);
 	});
 });

@@ -107,7 +107,7 @@ export interface AgentQueueRunDispositionContext<TMetadata = unknown> {
 	readonly error?: unknown;
 }
 
-export interface AgentQueueApplyContext {
+export interface AgentQueueApplyContext<_TMetadata = unknown> {
 	readonly kind: AgentQueueKind;
 	readonly source: AgentQueueDrainSource;
 	readonly context: AgentContext;
@@ -115,9 +115,9 @@ export interface AgentQueueApplyContext {
 	readonly emit: (event: AgentEvent) => void | Promise<void>;
 }
 
-export interface AgentQueueAdapter {
+export interface AgentQueueAdapter<TMetadata = unknown> {
 	hasQueuedItems(kind: AgentQueueKind): boolean;
-	applyQueuedItems(context: AgentQueueApplyContext): Promise<number>;
+	applyQueuedItems(context: AgentQueueApplyContext<TMetadata>): Promise<number>;
 }
 
 /** Awaited durability boundaries for queue ownership and application. */
@@ -223,7 +223,7 @@ export interface AgentLoopTurnUpdate {
 
 export interface PrepareNextTurnContext extends ShouldStopAfterTurnContext {}
 
-export interface AgentLoopConfig extends SimpleStreamOptions {
+export interface AgentLoopConfig<TMetadata = unknown> extends SimpleStreamOptions {
 	model: Model<any>;
 
 	/**
@@ -334,7 +334,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	getFollowUpMessages?: () => Promise<AgentMessage[]>;
 
 	/** Optional stable-envelope queue adapter used instead of the legacy destructive getters. */
-	queueAdapter?: AgentQueueAdapter;
+	queueAdapter?: AgentQueueAdapter<TMetadata>;
 
 	/**
 	 * Tool execution mode.

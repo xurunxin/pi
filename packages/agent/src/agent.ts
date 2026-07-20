@@ -102,7 +102,7 @@ function createMutableAgentState(
 }
 
 /** Options for constructing an {@link Agent}. */
-export interface AgentOptions {
+export interface AgentOptions<TMetadata = unknown> {
 	initialState?: Partial<Omit<AgentState, "pendingToolCalls" | "isStreaming" | "streamingMessage" | "errorMessage">>;
 	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => Promise<AgentMessage[]>;
@@ -126,19 +126,32 @@ export interface AgentOptions {
 	transport?: Transport;
 	maxRetryDelayMs?: number;
 	toolExecution?: ToolExecutionMode;
-	queueLifecycleHooks?: AgentQueueLifecycleHooks;
+	queueLifecycleHooks?: AgentQueueLifecycleHooks<TMetadata>;
 }
 
-class PendingMessageQueue {
-	private items: AgentQueueItem[] = [];
+type QueueEntry<TMetadata> = {
+	readonly item: AgentQueueItem<TMetadata>;
+	readonly token: symbol;
+	claimGeneration: number;
+	claim?: symbol;
+};
+
+type QueueClaim<TMetadata> = {
+	readonly entries: readonly QueueEntry<TMetadata>[];
+	readonly claim: symbol;
+	readonly generations: readonly number[];
+};
+
+class PendingMessageQueue<TMetadata = unknown> {
+	private items: QueueEntry<TMetadata>[] = [];
 	public mode: QueueMode;
 
 	constructor(mode: QueueMode) {
 		this.mode = mode;
 	}
 
-	enqueue(item: AgentQueueItem): void {
-		this.items.push(item);
+	enqueue(item: AgentQueueItem<TMetadata>): void {
+		this.items.push({ item, token: Symbol(item.id), claimGeneration: 0 });
 	}
 
 	hasItems(): boolean {
@@ -149,7 +162,7 @@ class PendingMessageQueue {
 		if (this.mode === "all") {
 			const drained = this.items.slice();
 			this.items = [];
-			return drained.map((item) => item.message);
+			return drained.map((entry) => entry.item.message);
 		}
 
 		const first = this.items[0];
@@ -157,37 +170,84 @@ class PendingMessageQueue {
 			return [];
 		}
 		this.items = this.items.slice(1);
-		return [first.message];
+		return [first.item.message];
 	}
 
 	clear(): void {
 		this.items = [];
 	}
 
-	selectAll(): AgentQueueItem[] {
-		return this.items.slice();
+	selectAll(): AgentQueueItem<TMetadata>[] {
+		return this.items.filter((entry) => !entry.claim).map((entry) => entry.item);
 	}
 
-	select(): AgentQueueItem[] {
-		return this.mode === "all" ? this.items.slice() : this.items.slice(0, 1);
+	claimForDrain(): QueueClaim<TMetadata> | undefined {
+		return this.claimEntries(this.mode === "all" ? this.items : this.items.slice(0, 1));
 	}
 
-	remove(items: readonly AgentQueueItem[]): void {
-		const ids = new Set(items.map((item) => item.id));
-		this.items = this.items.filter((item) => !ids.has(item.id));
+	claimForCancel(items: readonly AgentQueueItem<TMetadata>[]): QueueClaim<TMetadata> | undefined {
+		const ids = new Set(items);
+		return this.claimEntries(this.items.filter((entry) => ids.has(entry.item)));
+	}
+
+	isCurrent(claim: QueueClaim<TMetadata>): boolean {
+		return claim.entries.every(
+			(entry, index) => entry.claim === claim.claim && entry.claimGeneration === claim.generations[index],
+		);
+	}
+
+	release(claim: QueueClaim<TMetadata>): void {
+		for (let index = 0; index < claim.entries.length; index += 1) {
+			const entry = claim.entries[index];
+			if (entry && entry.claim === claim.claim && entry.claimGeneration === claim.generations[index]) {
+				entry.claim = undefined;
+			}
+		}
+	}
+
+	removeExact(claim: QueueClaim<TMetadata>): void {
+		const tokens = new Set(claim.entries.map((entry) => entry.token));
+		this.items = this.items.filter((entry) => !tokens.has(entry.token));
+	}
+
+	private claimEntries(entries: readonly QueueEntry<TMetadata>[]): QueueClaim<TMetadata> | undefined {
+		const selected = entries.filter((entry) => !entry.claim);
+		if (selected.length === 0) return undefined;
+		const claim = Symbol("queue-claim");
+		for (const entry of selected) {
+			entry.claimGeneration += 1;
+			entry.claim = claim;
+		}
+		return { entries: selected, claim, generations: selected.map((entry) => entry.claimGeneration) };
 	}
 }
 
-type ActiveRun = {
+type ActiveRun<TMetadata> = {
 	promise: Promise<void>;
 	resolve: () => void;
+	reject: (error: unknown) => void;
 	abortController: AbortController;
-	queueDisposition?: AgentQueueRunDispositionContext;
-	disposition?: AgentQueueRunDispositionContext;
+	queueDisposition?: AgentQueueRunDispositionContext<TMetadata>;
+	disposition?: AgentQueueRunDispositionContext<TMetadata>;
 	dispositionReported?: boolean;
 	settledReported?: boolean;
-	lifecycleHookFailed?: boolean;
 };
+
+type QueueReservation<TMetadata> = {
+	readonly fingerprint: string;
+	readonly item: AgentQueueItem<TMetadata>;
+	readonly pending?: Promise<AgentQueueItem<TMetadata>>;
+};
+
+export class AgentQueueConflictError extends Error {
+	readonly code: "missing_payload_digest" | "id_conflict";
+
+	constructor(code: "missing_payload_digest" | "id_conflict", message: string) {
+		super(message);
+		this.code = code;
+		this.name = "AgentQueueConflictError";
+	}
+}
 
 /**
  * Stateful wrapper around the low-level agent loop.
@@ -195,12 +255,13 @@ type ActiveRun = {
  * `Agent` owns the current transcript, emits lifecycle events, executes tools,
  * and exposes queueing APIs for steering and follow-up messages.
  */
-export class Agent {
+export class Agent<TMetadata = unknown> {
 	private _state: MutableAgentState;
 	private readonly listeners = new Set<(event: AgentEvent, signal: AbortSignal) => Promise<void> | void>();
-	private readonly steeringQueue: PendingMessageQueue;
-	private readonly followUpQueue: PendingMessageQueue;
-	private readonly queueLifecycleHooks?: AgentQueueLifecycleHooks;
+	private readonly steeringQueue: PendingMessageQueue<TMetadata>;
+	private readonly followUpQueue: PendingMessageQueue<TMetadata>;
+	private readonly queueLifecycleHooks?: AgentQueueLifecycleHooks<TMetadata>;
+	private readonly queueReservations = new Map<string, QueueReservation<TMetadata>>();
 	private legacyQueueSequence = 0;
 
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
@@ -224,7 +285,8 @@ export class Agent {
 		context: PrepareNextTurnContext,
 		signal?: AbortSignal,
 	) => Promise<AgentLoopTurnUpdate | undefined> | AgentLoopTurnUpdate | undefined;
-	private activeRun?: ActiveRun;
+	private activeRun?: ActiveRun<TMetadata>;
+	private lastRunOutcome: Promise<void> = Promise.resolve();
 	/** Session identifier forwarded to providers for cache-aware backends. */
 	public sessionId?: string;
 	/** Optional per-level thinking token budgets forwarded to the stream function. */
@@ -236,7 +298,7 @@ export class Agent {
 	/** Tool execution strategy for assistant messages that contain multiple tool calls. */
 	public toolExecution: ToolExecutionMode;
 
-	constructor(options: AgentOptions = {}) {
+	constructor(options: AgentOptions<TMetadata> = {}) {
 		this._state = createMutableAgentState(options.initialState);
 		this.convertToLlm = options.convertToLlm ?? defaultConvertToLlm;
 		this.transformContext = options.transformContext;
@@ -248,8 +310,8 @@ export class Agent {
 		this.afterToolCall = options.afterToolCall;
 		this.prepareNextTurn = options.prepareNextTurn;
 		this.prepareNextTurnWithContext = options.prepareNextTurnWithContext;
-		this.steeringQueue = new PendingMessageQueue(options.steeringMode ?? "one-at-a-time");
-		this.followUpQueue = new PendingMessageQueue(options.followUpMode ?? "one-at-a-time");
+		this.steeringQueue = new PendingMessageQueue<TMetadata>(options.steeringMode ?? "one-at-a-time");
+		this.followUpQueue = new PendingMessageQueue<TMetadata>(options.followUpMode ?? "one-at-a-time");
 		this.queueLifecycleHooks = options.queueLifecycleHooks;
 		this.sessionId = options.sessionId;
 		this.thinkingBudgets = options.thinkingBudgets;
@@ -313,29 +375,59 @@ export class Agent {
 	}
 
 	/** Queue a message after its durable enqueue hook has completed. */
-	async enqueue<TMetadata = unknown>(
+	async enqueue(
 		message: AgentMessage,
 		options: AgentQueueEnqueueOptions<TMetadata>,
 	): Promise<AgentQueueItem<TMetadata>> {
+		if (!options.payloadDigest?.trim()) {
+			throw new AgentQueueConflictError(
+				"missing_payload_digest",
+				"Durable queue items require a non-empty payloadDigest.",
+			);
+		}
 		const item: AgentQueueItem<TMetadata> = { message, ...options };
-		await this.queueLifecycleHooks?.onEnqueue({ item }, this.signal);
-		this.queueForKind(options.kind).enqueue(item);
-		return item;
+		const fingerprint = this.queueFingerprint(item);
+		const existing = this.queueReservations.get(item.id);
+		if (existing) {
+			if (existing.fingerprint !== fingerprint) {
+				throw new AgentQueueConflictError(
+					"id_conflict",
+					`Queue item id "${item.id}" is already reserved for different content.`,
+				);
+			}
+			return existing.pending ? await existing.pending : existing.item;
+		}
+
+		let resolvePending!: (queued: AgentQueueItem<TMetadata>) => void;
+		let rejectPending!: (error: unknown) => void;
+		const pending = new Promise<AgentQueueItem<TMetadata>>((resolve, reject) => {
+			resolvePending = resolve;
+			rejectPending = reject;
+		});
+		this.queueReservations.set(item.id, { item, fingerprint, pending });
+		try {
+			await this.queueLifecycleHooks?.onEnqueue({ item }, this.signal);
+			this.queueForKind(options.kind).enqueue(item);
+			this.queueReservations.set(item.id, { item, fingerprint });
+			resolvePending(item);
+			return item;
+		} catch (error) {
+			if (this.queueReservations.get(item.id)?.pending === pending) {
+				this.queueReservations.delete(item.id);
+			}
+			rejectPending(error);
+			void pending.catch(() => {});
+			throw error;
+		}
 	}
 
 	/** Asynchronously queue a steering message with a stable host identity. */
-	steerAsync<TMetadata = unknown>(
-		message: AgentMessage,
-		identity: AgentQueueIdentity<TMetadata>,
-	): Promise<AgentQueueItem<TMetadata>> {
+	steerAsync(message: AgentMessage, identity: AgentQueueIdentity<TMetadata>): Promise<AgentQueueItem<TMetadata>> {
 		return this.enqueue(message, { kind: "steer", ...identity });
 	}
 
 	/** Asynchronously queue a follow-up message with a stable host identity. */
-	followUpAsync<TMetadata = unknown>(
-		message: AgentMessage,
-		identity: AgentQueueIdentity<TMetadata>,
-	): Promise<AgentQueueItem<TMetadata>> {
+	followUpAsync(message: AgentMessage, identity: AgentQueueIdentity<TMetadata>): Promise<AgentQueueItem<TMetadata>> {
 		return this.enqueue(message, { kind: "follow_up", ...identity });
 	}
 
@@ -359,17 +451,17 @@ export class Agent {
 	}
 
 	/** Cancel all pending steering messages after the host confirms cancellation. */
-	clearSteeringQueueAsync(reason?: string): Promise<AgentQueueItem[]> {
+	clearSteeringQueueAsync(reason?: string): Promise<AgentQueueItem<TMetadata>[]> {
 		return this.cancelQueueItems(this.steeringQueue.selectAll(), reason);
 	}
 
 	/** Cancel all pending follow-up messages after the host confirms cancellation. */
-	clearFollowUpQueueAsync(reason?: string): Promise<AgentQueueItem[]> {
+	clearFollowUpQueueAsync(reason?: string): Promise<AgentQueueItem<TMetadata>[]> {
 		return this.cancelQueueItems(this.followUpQueue.selectAll(), reason);
 	}
 
 	/** Cancel all pending messages after the host confirms cancellation. */
-	clearAllQueuesAsync(reason?: string): Promise<AgentQueueItem[]> {
+	clearAllQueuesAsync(reason?: string): Promise<AgentQueueItem<TMetadata>[]> {
 		return this.cancelQueueItems([...this.steeringQueue.selectAll(), ...this.followUpQueue.selectAll()], reason);
 	}
 
@@ -394,7 +486,7 @@ export class Agent {
 	 * This resolves after `agent_end` listeners settle.
 	 */
 	waitForIdle(): Promise<void> {
-		return this.activeRun?.promise ?? Promise.resolve();
+		return this.activeRun?.promise ?? this.lastRunOutcome;
 	}
 
 	/** Clear transcript state, runtime state, and queued messages. */
@@ -419,23 +511,51 @@ export class Agent {
 		this._state.errorMessage = undefined;
 	}
 
-	private createLegacyQueueItem(kind: AgentQueueKind, message: AgentMessage): AgentQueueItem {
+	private createLegacyQueueItem(kind: AgentQueueKind, message: AgentMessage): AgentQueueItem<TMetadata> {
 		this.legacyQueueSequence += 1;
 		return { id: `legacy-${kind}-${this.legacyQueueSequence}`, kind, message };
 	}
 
-	private queueForKind(kind: AgentQueueKind): PendingMessageQueue {
+	private queueForKind(kind: AgentQueueKind): PendingMessageQueue<TMetadata> {
 		return kind === "steer" ? this.steeringQueue : this.followUpQueue;
 	}
 
-	private async cancelQueueItems(items: AgentQueueItem[], reason?: string): Promise<AgentQueueItem[]> {
-		if (items.length === 0) {
+	private async cancelQueueItems(
+		items: AgentQueueItem<TMetadata>[],
+		reason?: string,
+	): Promise<AgentQueueItem<TMetadata>[]> {
+		const steeringClaim = this.steeringQueue.claimForCancel(items);
+		const followUpClaim = this.followUpQueue.claimForCancel(items);
+		const claimedItems = [
+			...(steeringClaim?.entries.map((entry) => entry.item) ?? []),
+			...(followUpClaim?.entries.map((entry) => entry.item) ?? []),
+		];
+		if (claimedItems.length === 0) {
 			return [];
 		}
-		await this.queueLifecycleHooks?.onCancel({ items, reason }, this.signal);
-		this.steeringQueue.remove(items);
-		this.followUpQueue.remove(items);
-		return items;
+		try {
+			await this.queueLifecycleHooks?.onCancel({ items: claimedItems, reason }, this.signal);
+			if (steeringClaim && this.steeringQueue.isCurrent(steeringClaim))
+				this.steeringQueue.removeExact(steeringClaim);
+			if (followUpClaim && this.followUpQueue.isCurrent(followUpClaim))
+				this.followUpQueue.removeExact(followUpClaim);
+			return claimedItems;
+		} catch (error) {
+			if (steeringClaim) this.steeringQueue.release(steeringClaim);
+			if (followUpClaim) this.followUpQueue.release(followUpClaim);
+			throw error;
+		}
+	}
+
+	private queueFingerprint(item: AgentQueueItem<TMetadata>): string {
+		return JSON.stringify({
+			kind: item.kind,
+			idempotencyKey: item.idempotencyKey,
+			payloadDigest: item.payloadDigest,
+			correlationId: item.correlationId,
+			logicalSequence: item.logicalSequence,
+			metadata: item.metadata,
+		});
 	}
 
 	private assertSynchronousQueueMutationAllowed(asyncMethod: string): void {
@@ -558,7 +678,7 @@ export class Agent {
 		};
 	}
 
-	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig {
+	private createLoopConfig(options: { skipInitialSteeringPoll?: boolean } = {}): AgentLoopConfig<TMetadata> {
 		let skipInitialSteeringPoll = options.skipInitialSteeringPoll === true;
 		return {
 			model: this._state.model,
@@ -601,42 +721,54 @@ export class Agent {
 		};
 	}
 
-	private async applyQueuedItems(context: AgentQueueApplyContext): Promise<number> {
+	private async applyQueuedItems(context: AgentQueueApplyContext<TMetadata>): Promise<number> {
 		const queue = this.queueForKind(context.kind);
 		this.signal?.throwIfAborted();
-		const items = queue.select();
-		if (items.length === 0) {
+		const claim = queue.claimForDrain();
+		if (!claim) {
 			return 0;
 		}
+		const items = claim.entries.map((entry) => entry.item);
 		const batch = { items, mode: queue.mode, source: context.source } as const;
-		await this.queueLifecycleHooks?.onBeforeDrain(batch, this.signal);
-
-		const contextLength = context.context.messages.length;
-		const newMessagesLength = context.newMessages.length;
-		const messages = items.map((item) => item.message);
-		context.context.messages.push(...messages);
-		context.newMessages.push(...messages);
+		let contextLength: number | undefined;
+		let newMessagesLength: number | undefined;
 		try {
+			await this.queueLifecycleHooks?.onBeforeDrain(batch, this.signal);
+			this.signal?.throwIfAborted();
+			if (!queue.isCurrent(claim)) return 0;
+
+			contextLength = context.context.messages.length;
+			newMessagesLength = context.newMessages.length;
+			const messages = items.map((item) => item.message);
+			this.signal?.throwIfAborted();
+			context.context.messages.push(...messages);
+			context.newMessages.push(...messages);
+			this.signal?.throwIfAborted();
 			await this.queueLifecycleHooks?.onContextApplied({ batch, context: context.context.messages }, this.signal);
+			if (!queue.isCurrent(claim)) {
+				throw new Error("Queue claim was replaced before context application completed.");
+			}
+			queue.removeExact(claim);
+			if (this.activeRun) {
+				this.activeRun.queueDisposition = { disposition: "context_applied", batch };
+			}
+			for (const message of messages) {
+				await context.emit({ type: "message_start", message });
+				await context.emit({ type: "message_end", message });
+			}
+			await this.queueLifecycleHooks?.onApplied(batch, this.signal);
+			if (this.activeRun) {
+				this.activeRun.queueDisposition = undefined;
+			}
+			return items.length;
 		} catch (error) {
-			context.context.messages.splice(contextLength);
-			context.newMessages.splice(newMessagesLength);
+			if (queue.isCurrent(claim) && contextLength !== undefined && newMessagesLength !== undefined) {
+				context.context.messages.splice(contextLength);
+				context.newMessages.splice(newMessagesLength);
+			}
+			if (queue.isCurrent(claim)) queue.release(claim);
 			throw error;
 		}
-
-		queue.remove(items);
-		for (const message of messages) {
-			await context.emit({ type: "message_start", message });
-			await context.emit({ type: "message_end", message });
-		}
-		if (this.activeRun) {
-			this.activeRun.queueDisposition = { disposition: "context_applied", batch };
-		}
-		await this.queueLifecycleHooks?.onApplied(batch, this.signal);
-		if (this.activeRun) {
-			this.activeRun.queueDisposition = undefined;
-		}
-		return items.length;
 	}
 
 	private async runWithLifecycle(executor: (signal: AbortSignal) => Promise<void>): Promise<void> {
@@ -646,34 +778,41 @@ export class Agent {
 
 		const abortController = new AbortController();
 		let resolvePromise = () => {};
-		const promise = new Promise<void>((resolve) => {
+		let rejectPromise: (error: unknown) => void = () => {};
+		const promise = new Promise<void>((resolve, reject) => {
 			resolvePromise = resolve;
+			rejectPromise = reject;
 		});
-		this.activeRun = { promise, resolve: resolvePromise, abortController };
+		void promise.catch(() => {});
+		this.activeRun = { promise, resolve: resolvePromise, reject: rejectPromise, abortController };
+		this.lastRunOutcome = promise;
 
 		this._state.isStreaming = true;
 		this._state.streamingMessage = undefined;
 		this._state.errorMessage = undefined;
 
+		let failure: unknown;
 		try {
 			await executor(abortController.signal);
 		} catch (error) {
-			if (this.activeRun?.lifecycleHookFailed) {
-				throw error;
-			}
+			failure = error;
 			if (this.activeRun && !this.activeRun.queueDisposition) {
 				this.activeRun.queueDisposition = {
 					disposition: abortController.signal.aborted ? "aborted" : "error",
 					error,
 				};
 			}
-			await this.handleRunFailure(error, abortController.signal.aborted);
-			if (this.queueLifecycleHooks) {
-				throw error;
+			try {
+				await this.handleRunFailure(error, abortController.signal.aborted);
+			} catch (recoveryError) {
+				failure ??= recoveryError;
 			}
 		} finally {
-			this.finishRun();
+			const finalizationFailure = await this.finalizeRunLifecycle(failure);
+			failure ??= finalizationFailure;
+			this.finishRun(failure);
 		}
+		if (failure && this.queueLifecycleHooks) throw failure;
 	}
 
 	private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
@@ -694,11 +833,47 @@ export class Agent {
 		await this.processEvents({ type: "agent_end", messages: [failureMessage] });
 	}
 
-	private finishRun(): void {
+	private async finalizeRunLifecycle(failure: unknown): Promise<unknown> {
+		const run = this.activeRun;
+		if (!run || !this.queueLifecycleHooks) return undefined;
+		let finalizationFailure: unknown;
+		try {
+			if (!run.disposition) {
+				run.disposition =
+					run.queueDisposition ??
+					({
+						disposition: run.abortController.signal.aborted ? "aborted" : "error",
+						error: failure,
+					} satisfies AgentQueueRunDispositionContext<TMetadata>);
+			}
+			if (!run.dispositionReported) {
+				run.dispositionReported = true;
+				await this.queueLifecycleHooks.onRunDisposition(run.disposition, run.abortController.signal);
+			}
+		} catch (error) {
+			finalizationFailure = error;
+		} finally {
+			try {
+				if (!run.settledReported && run.disposition) {
+					run.settledReported = true;
+					await this.queueLifecycleHooks.onSettled(run.disposition, run.abortController.signal);
+				}
+			} catch (error) {
+				finalizationFailure ??= error;
+			}
+		}
+		return finalizationFailure;
+	}
+
+	private finishRun(failure: unknown): void {
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
-		this.activeRun?.resolve();
+		if (failure) {
+			this.activeRun?.reject(failure);
+		} else {
+			this.activeRun?.resolve();
+		}
 		this.activeRun = undefined;
 	}
 
@@ -759,9 +934,6 @@ export class Agent {
 		for (const listener of this.listeners) {
 			await listener(event, signal);
 		}
-		if (event.type === "agent_end") {
-			await this.reportRunSettled();
-		}
 	}
 
 	private async reportRunDisposition(event: Extract<AgentEvent, { type: "agent_end" }>): Promise<void> {
@@ -774,29 +946,13 @@ export class Agent {
 		if (!this.queueLifecycleHooks) {
 			return;
 		}
-		try {
-			await this.queueLifecycleHooks.onRunDisposition(run.disposition, run.abortController.signal);
-		} catch (error) {
-			run.lifecycleHookFailed = true;
-			throw error;
-		}
+		const disposition = run.disposition;
+		await this.queueLifecycleHooks.onRunDisposition(disposition, run.abortController.signal);
 	}
 
-	private async reportRunSettled(): Promise<void> {
-		const run = this.activeRun;
-		if (!run || run.settledReported || !run.disposition || !this.queueLifecycleHooks) {
-			return;
-		}
-		run.settledReported = true;
-		try {
-			await this.queueLifecycleHooks.onSettled(run.disposition, run.abortController.signal);
-		} catch (error) {
-			run.lifecycleHookFailed = true;
-			throw error;
-		}
-	}
-
-	private inferRunDisposition(event: Extract<AgentEvent, { type: "agent_end" }>): AgentQueueRunDispositionContext {
+	private inferRunDisposition(
+		event: Extract<AgentEvent, { type: "agent_end" }>,
+	): AgentQueueRunDispositionContext<TMetadata> {
 		for (let index = event.messages.length - 1; index >= 0; index -= 1) {
 			const message = event.messages[index];
 			if (message?.role !== "assistant") continue;
