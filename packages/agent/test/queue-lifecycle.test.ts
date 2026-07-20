@@ -979,7 +979,11 @@ describe("Agent durable queue lifecycle", () => {
 		const cancelEntered = deferred();
 		const cancelGate = deferred();
 		const order: string[] = [];
-		const provider = vi.fn(() => order.push("provider"));
+		let cancelSettled = false;
+		const provider = vi.fn(() => {
+			if (!cancelSettled) throw new Error("provider bypassed cancellation barrier");
+			order.push("provider");
+		});
 		const agent = new Agent({
 			streamFn: successfulStream(provider),
 			queueLifecycleHooks: hooks({
@@ -999,6 +1003,7 @@ describe("Agent durable queue lifecycle", () => {
 		const prompt = agent.prompt("initial");
 		await allowAsyncWorkToAdvance();
 		expect(provider).not.toHaveBeenCalled();
+		cancelSettled = true;
 		cancelGate.resolve();
 		await expect(cancel).rejects.toThrow("cancel failed");
 		await prompt;
@@ -1010,7 +1015,11 @@ describe("Agent durable queue lifecycle", () => {
 		const cancelEntered = deferred();
 		const cancelGate = deferred();
 		const order: string[] = [];
-		const provider = vi.fn(() => order.push("provider"));
+		let cancelSettled = false;
+		const provider = vi.fn(() => {
+			if (!cancelSettled) throw new Error("provider bypassed cancellation barrier");
+			order.push("provider");
+		});
 		const agent = new Agent({
 			streamFn: successfulStream(provider),
 			queueLifecycleHooks: hooks({
@@ -1033,6 +1042,7 @@ describe("Agent durable queue lifecycle", () => {
 		const prompt = agent.prompt("initial");
 		await allowAsyncWorkToAdvance();
 		expect(provider).not.toHaveBeenCalled();
+		cancelSettled = true;
 		cancelGate.resolve();
 		await cancel;
 		await prompt;
@@ -1044,7 +1054,10 @@ describe("Agent durable queue lifecycle", () => {
 		const cancelEntered = deferred();
 		const cancelGate = deferred();
 		const batches: string[][] = [];
-		const provider = vi.fn();
+		let cancelSettled = false;
+		const provider = vi.fn(() => {
+			if (!cancelSettled) throw new Error("provider bypassed cancellation barrier");
+		});
 		const agent = new Agent({
 			steeringMode: "all",
 			streamFn: successfulStream(provider),
@@ -1068,6 +1081,7 @@ describe("Agent durable queue lifecycle", () => {
 		await allowAsyncWorkToAdvance();
 		expect(provider).not.toHaveBeenCalled();
 		expect(batches).toEqual([]);
+		cancelSettled = true;
 		cancelGate.resolve();
 		await expect(cancel).rejects.toThrow("cancel failed");
 		await prompt;
@@ -1077,7 +1091,10 @@ describe("Agent durable queue lifecycle", () => {
 	it("does not let follow-up pass blocked steering and aborts barrier waits without provider calls", async () => {
 		const cancelEntered = deferred();
 		const cancelGate = deferred();
-		const provider = vi.fn();
+		let cancelSettled = false;
+		const provider = vi.fn(() => {
+			if (!cancelSettled) throw new Error("provider bypassed cancellation barrier");
+		});
 		const applied: string[] = [];
 		const agent = new Agent({
 			streamFn: successfulStream(provider),
@@ -1109,6 +1126,7 @@ describe("Agent durable queue lifecycle", () => {
 		await expect(prompt).rejects.toThrow();
 		expect(applied).toEqual([]);
 		expect(provider).not.toHaveBeenCalled();
+		cancelSettled = true;
 		cancelGate.resolve();
 		await cancel;
 		await agent.clearFollowUpQueueAsync();
