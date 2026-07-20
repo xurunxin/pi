@@ -134,6 +134,12 @@ type QueueEntry<TMetadata> = {
 	readonly token: symbol;
 	claimGeneration: number;
 	claim?: symbol;
+	claimSettlement?: QueueClaimSettlement;
+};
+
+type QueueClaimSettlement = {
+	readonly promise: Promise<void>;
+	readonly resolve: () => void;
 };
 
 type QueueClaim<TMetadata> = {
@@ -141,6 +147,11 @@ type QueueClaim<TMetadata> = {
 	readonly claim: symbol;
 	readonly generations: readonly number[];
 };
+
+type QueueDrainSelection<TMetadata> =
+	| { readonly kind: "empty" }
+	| { readonly kind: "blocked"; readonly settlement: Promise<void> }
+	| { readonly kind: "claimed"; readonly claim: QueueClaim<TMetadata> };
 
 class PendingMessageQueue<TMetadata = unknown> {
 	private items: QueueEntry<TMetadata>[] = [];
@@ -174,6 +185,7 @@ class PendingMessageQueue<TMetadata = unknown> {
 	}
 
 	clear(): void {
+		for (const entry of this.items) this.invalidateClaim(entry);
 		this.items = [];
 	}
 
@@ -181,8 +193,16 @@ class PendingMessageQueue<TMetadata = unknown> {
 		return this.items.filter((entry) => !entry.claim).map((entry) => entry.item);
 	}
 
-	claimForDrain(): QueueClaim<TMetadata> | undefined {
-		return this.claimEntries(this.mode === "all" ? this.items : this.items.slice(0, 1));
+	selectForDrain(): QueueDrainSelection<TMetadata> {
+		const selected = this.mode === "all" ? this.items.slice() : this.items.slice(0, 1);
+		if (selected.length === 0) return { kind: "empty" };
+		const blocked = selected.flatMap((entry) => (entry.claimSettlement ? [entry.claimSettlement.promise] : []));
+		if (blocked.length > 0) {
+			return { kind: "blocked", settlement: Promise.all(blocked).then(() => {}) };
+		}
+		const claim = this.claimEntries(selected);
+		if (!claim) throw new Error("Unclaimed queue selection could not be claimed.");
+		return { kind: "claimed", claim };
 	}
 
 	claimForCancel(items: readonly AgentQueueItem<TMetadata>[]): QueueClaim<TMetadata> | undefined {
@@ -192,7 +212,10 @@ class PendingMessageQueue<TMetadata = unknown> {
 
 	isCurrent(claim: QueueClaim<TMetadata>): boolean {
 		return claim.entries.every(
-			(entry, index) => entry.claim === claim.claim && entry.claimGeneration === claim.generations[index],
+			(entry, index) =>
+				this.items.includes(entry) &&
+				entry.claim === claim.claim &&
+				entry.claimGeneration === claim.generations[index],
 		);
 	}
 
@@ -200,25 +223,41 @@ class PendingMessageQueue<TMetadata = unknown> {
 		for (let index = 0; index < claim.entries.length; index += 1) {
 			const entry = claim.entries[index];
 			if (entry && entry.claim === claim.claim && entry.claimGeneration === claim.generations[index]) {
-				entry.claim = undefined;
+				this.invalidateClaim(entry);
 			}
 		}
 	}
 
 	removeExact(claim: QueueClaim<TMetadata>): void {
 		const tokens = new Set(claim.entries.map((entry) => entry.token));
+		for (const entry of claim.entries) this.invalidateClaim(entry);
 		this.items = this.items.filter((entry) => !tokens.has(entry.token));
 	}
 
+	waitForClaimSettlement(): Promise<void> | undefined {
+		const settlements = this.items.flatMap((entry) => (entry.claimSettlement ? [entry.claimSettlement.promise] : []));
+		return settlements.length > 0 ? Promise.all(settlements).then(() => {}) : undefined;
+	}
+
 	private claimEntries(entries: readonly QueueEntry<TMetadata>[]): QueueClaim<TMetadata> | undefined {
-		const selected = entries.filter((entry) => !entry.claim);
-		if (selected.length === 0) return undefined;
+		if (entries.length === 0 || entries.some((entry) => entry.claim)) return undefined;
 		const claim = Symbol("queue-claim");
-		for (const entry of selected) {
+		for (const entry of entries) {
 			entry.claimGeneration += 1;
 			entry.claim = claim;
+			let resolve = () => {};
+			const promise = new Promise<void>((resolvePromise) => {
+				resolve = resolvePromise;
+			});
+			entry.claimSettlement = { promise, resolve };
 		}
-		return { entries: selected, claim, generations: selected.map((entry) => entry.claimGeneration) };
+		return { entries, claim, generations: entries.map((entry) => entry.claimGeneration) };
+	}
+
+	private invalidateClaim(entry: QueueEntry<TMetadata>): void {
+		entry.claim = undefined;
+		entry.claimSettlement?.resolve();
+		entry.claimSettlement = undefined;
 	}
 }
 
@@ -231,6 +270,7 @@ type ActiveRun<TMetadata> = {
 	disposition?: AgentQueueRunDispositionContext<TMetadata>;
 	dispositionReported?: boolean;
 	settledReported?: boolean;
+	appliedItems?: Set<AgentQueueItem<TMetadata>>;
 };
 
 type QueueReservation<TMetadata> = {
@@ -238,6 +278,8 @@ type QueueReservation<TMetadata> = {
 	readonly item: AgentQueueItem<TMetadata>;
 	readonly pending?: Promise<AgentQueueItem<TMetadata>>;
 };
+
+type RunOutcome = { readonly ok: true } | { readonly ok: false; readonly reason: unknown };
 
 export class AgentQueueConflictError extends Error {
 	readonly code: "missing_payload_digest" | "id_conflict";
@@ -262,6 +304,8 @@ export class Agent<TMetadata = unknown> {
 	private readonly followUpQueue: PendingMessageQueue<TMetadata>;
 	private readonly queueLifecycleHooks?: AgentQueueLifecycleHooks<TMetadata>;
 	private readonly queueReservations = new Map<string, QueueReservation<TMetadata>>();
+	private resetAdmissionBarrier?: QueueClaimSettlement;
+	private resetTask?: Promise<void>;
 	private legacyQueueSequence = 0;
 
 	public convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
@@ -387,37 +431,45 @@ export class Agent<TMetadata = unknown> {
 		}
 		const item: AgentQueueItem<TMetadata> = { message, ...options };
 		const fingerprint = this.queueFingerprint(item);
-		const existing = this.queueReservations.get(item.id);
-		if (existing) {
-			if (existing.fingerprint !== fingerprint) {
-				throw new AgentQueueConflictError(
-					"id_conflict",
-					`Queue item id "${item.id}" is already reserved for different content.`,
-				);
+		while (true) {
+			const existing = this.queueReservations.get(item.id);
+			if (existing) {
+				if (existing.fingerprint !== fingerprint) {
+					throw new AgentQueueConflictError(
+						"id_conflict",
+						`Queue item id "${item.id}" is already reserved for different content.`,
+					);
+				}
+				return existing.pending ? await existing.pending : existing.item;
 			}
-			return existing.pending ? await existing.pending : existing.item;
-		}
 
-		let resolvePending!: (queued: AgentQueueItem<TMetadata>) => void;
-		let rejectPending!: (error: unknown) => void;
-		const pending = new Promise<AgentQueueItem<TMetadata>>((resolve, reject) => {
-			resolvePending = resolve;
-			rejectPending = reject;
-		});
-		this.queueReservations.set(item.id, { item, fingerprint, pending });
-		try {
-			await this.queueLifecycleHooks?.onEnqueue({ item }, this.signal);
-			this.queueForKind(options.kind).enqueue(item);
-			this.queueReservations.set(item.id, { item, fingerprint });
-			resolvePending(item);
-			return item;
-		} catch (error) {
-			if (this.queueReservations.get(item.id)?.pending === pending) {
-				this.queueReservations.delete(item.id);
+			const resetBarrier = this.resetAdmissionBarrier;
+			if (resetBarrier) {
+				await resetBarrier.promise;
+				continue;
 			}
-			rejectPending(error);
-			void pending.catch(() => {});
-			throw error;
+
+			let resolvePending!: (queued: AgentQueueItem<TMetadata>) => void;
+			let rejectPending!: (error: unknown) => void;
+			const pending = new Promise<AgentQueueItem<TMetadata>>((resolve, reject) => {
+				resolvePending = resolve;
+				rejectPending = reject;
+			});
+			this.queueReservations.set(item.id, { item, fingerprint, pending });
+			try {
+				await this.queueLifecycleHooks?.onEnqueue({ item }, this.signal);
+				this.queueForKind(options.kind).enqueue(item);
+				this.queueReservations.set(item.id, { item, fingerprint });
+				resolvePending(item);
+				return item;
+			} catch (error) {
+				if (this.queueReservations.get(item.id)?.pending === pending) {
+					this.queueReservations.delete(item.id);
+				}
+				rejectPending(error);
+				void pending.catch(() => {});
+				throw error;
+			}
 		}
 	}
 
@@ -499,8 +551,46 @@ export class Agent<TMetadata = unknown> {
 
 	/** Reset state after pending messages have been durably cancelled. */
 	async resetAsync(reason?: string): Promise<void> {
-		await this.clearAllQueuesAsync(reason);
+		if (this.resetTask) return await this.resetTask;
+		let resolveBarrier = () => {};
+		const barrierPromise = new Promise<void>((resolve) => {
+			resolveBarrier = resolve;
+		});
+		const barrier = { promise: barrierPromise, resolve: resolveBarrier };
+		this.resetAdmissionBarrier = barrier;
+		const task = this.performReset(reason).finally(() => {
+			if (this.resetAdmissionBarrier === barrier) this.resetAdmissionBarrier = undefined;
+			barrier.resolve();
+			if (this.resetTask === task) this.resetTask = undefined;
+		});
+		this.resetTask = task;
+		await task;
+	}
+
+	private async performReset(reason?: string): Promise<void> {
+		const pendingAdmissions = [...this.queueReservations.values()].flatMap((reservation) =>
+			reservation.pending ? [reservation.pending] : [],
+		);
+		await Promise.allSettled(pendingAdmissions);
+		await this.cancelAllQueuesForReset(reason);
 		this.resetState();
+		this.queueReservations.clear();
+	}
+
+	private async cancelAllQueuesForReset(reason?: string): Promise<void> {
+		while (this.hasQueuedMessages()) {
+			const items = [...this.steeringQueue.selectAll(), ...this.followUpQueue.selectAll()];
+			if (items.length > 0) {
+				await this.cancelQueueItems(items, reason);
+				continue;
+			}
+			const settlements = [
+				this.steeringQueue.waitForClaimSettlement(),
+				this.followUpQueue.waitForClaimSettlement(),
+			].filter((settlement): settlement is Promise<void> => settlement !== undefined);
+			if (settlements.length === 0) throw new Error("Queued reset work has no active claim settlement.");
+			await Promise.race(settlements);
+		}
 	}
 
 	private resetState(): void {
@@ -535,16 +625,23 @@ export class Agent<TMetadata = unknown> {
 		}
 		try {
 			await this.queueLifecycleHooks?.onCancel({ items: claimedItems, reason }, this.signal);
-			if (steeringClaim && this.steeringQueue.isCurrent(steeringClaim))
+			if (steeringClaim && this.steeringQueue.isCurrent(steeringClaim)) {
 				this.steeringQueue.removeExact(steeringClaim);
-			if (followUpClaim && this.followUpQueue.isCurrent(followUpClaim))
+			}
+			if (followUpClaim && this.followUpQueue.isCurrent(followUpClaim)) {
 				this.followUpQueue.removeExact(followUpClaim);
+			}
+			for (const item of claimedItems) this.deleteQueueReservation(item);
 			return claimedItems;
 		} catch (error) {
 			if (steeringClaim) this.steeringQueue.release(steeringClaim);
 			if (followUpClaim) this.followUpQueue.release(followUpClaim);
 			throw error;
 		}
+	}
+
+	private deleteQueueReservation(item: AgentQueueItem<TMetadata>): void {
+		if (this.queueReservations.get(item.id)?.item === item) this.queueReservations.delete(item.id);
 	}
 
 	private queueFingerprint(item: AgentQueueItem<TMetadata>): string {
@@ -723,13 +820,21 @@ export class Agent<TMetadata = unknown> {
 
 	private async applyQueuedItems(context: AgentQueueApplyContext<TMetadata>): Promise<number> {
 		const queue = this.queueForKind(context.kind);
-		this.signal?.throwIfAborted();
-		const claim = queue.claimForDrain();
-		if (!claim) {
-			return 0;
+		let claim: QueueClaim<TMetadata>;
+		while (true) {
+			this.signal?.throwIfAborted();
+			const selection = queue.selectForDrain();
+			if (selection.kind === "empty") return 0;
+			if (selection.kind === "blocked") {
+				await this.waitForQueueBarrier(selection.settlement, this.signal);
+				continue;
+			}
+			claim = selection.claim;
+			break;
 		}
 		const items = claim.entries.map((entry) => entry.item);
 		const batch = { items, mode: queue.mode, source: context.source } as const;
+		let phase: "claimed" | "tentative" | "context_applied" = "claimed";
 		let contextLength: number | undefined;
 		let newMessagesLength: number | undefined;
 		try {
@@ -741,17 +846,21 @@ export class Agent<TMetadata = unknown> {
 			newMessagesLength = context.newMessages.length;
 			const messages = items.map((item) => item.message);
 			this.signal?.throwIfAborted();
+			phase = "tentative";
 			context.context.messages.push(...messages);
 			context.newMessages.push(...messages);
 			this.signal?.throwIfAborted();
 			await this.queueLifecycleHooks?.onContextApplied({ batch, context: context.context.messages }, this.signal);
+			phase = "context_applied";
+			if (this.activeRun) {
+				this.activeRun.queueDisposition = { disposition: "context_applied", batch };
+				this.activeRun.appliedItems ??= new Set();
+				for (const item of items) this.activeRun.appliedItems.add(item);
+			}
 			if (!queue.isCurrent(claim)) {
 				throw new Error("Queue claim was replaced before context application completed.");
 			}
 			queue.removeExact(claim);
-			if (this.activeRun) {
-				this.activeRun.queueDisposition = { disposition: "context_applied", batch };
-			}
 			for (const message of messages) {
 				await context.emit({ type: "message_start", message });
 				await context.emit({ type: "message_end", message });
@@ -762,12 +871,36 @@ export class Agent<TMetadata = unknown> {
 			}
 			return items.length;
 		} catch (error) {
-			if (queue.isCurrent(claim) && contextLength !== undefined && newMessagesLength !== undefined) {
+			if (
+				phase !== "context_applied" &&
+				queue.isCurrent(claim) &&
+				contextLength !== undefined &&
+				newMessagesLength !== undefined
+			) {
 				context.context.messages.splice(contextLength);
 				context.newMessages.splice(newMessagesLength);
 			}
-			if (queue.isCurrent(claim)) queue.release(claim);
+			if (phase !== "context_applied" && queue.isCurrent(claim)) queue.release(claim);
 			throw error;
+		}
+	}
+
+	private async waitForQueueBarrier(settlement: Promise<void>, signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
+		if (!signal) {
+			await settlement;
+			return;
+		}
+		let rejectAborted: (reason: unknown) => void = () => {};
+		const aborted = new Promise<never>((_resolve, reject) => {
+			rejectAborted = reject;
+		});
+		const onAbort = () => rejectAborted(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+		try {
+			await Promise.race([settlement, aborted]);
+		} finally {
+			signal.removeEventListener("abort", onAbort);
 		}
 	}
 
@@ -791,11 +924,11 @@ export class Agent<TMetadata = unknown> {
 		this._state.streamingMessage = undefined;
 		this._state.errorMessage = undefined;
 
-		let failure: unknown;
+		let outcome: RunOutcome = { ok: true };
 		try {
 			await executor(abortController.signal);
 		} catch (error) {
-			failure = error;
+			outcome = { ok: false, reason: error };
 			if (this.activeRun && !this.activeRun.queueDisposition) {
 				this.activeRun.queueDisposition = {
 					disposition: abortController.signal.aborted ? "aborted" : "error",
@@ -804,15 +937,16 @@ export class Agent<TMetadata = unknown> {
 			}
 			try {
 				await this.handleRunFailure(error, abortController.signal.aborted);
-			} catch (recoveryError) {
-				failure ??= recoveryError;
+			} catch (synthesisError) {
+				const synthesisOutcome: RunOutcome = { ok: false, reason: synthesisError };
+				if (outcome.ok) outcome = synthesisOutcome;
 			}
 		} finally {
-			const finalizationFailure = await this.finalizeRunLifecycle(failure);
-			failure ??= finalizationFailure;
-			this.finishRun(failure);
+			const finalizationOutcome = await this.finalizeRunLifecycle(outcome);
+			if (outcome.ok && !finalizationOutcome.ok) outcome = finalizationOutcome;
+			this.finishRun(outcome);
 		}
-		if (failure && this.queueLifecycleHooks) throw failure;
+		if (!outcome.ok && this.queueLifecycleHooks) throw outcome.reason;
 	}
 
 	private async handleRunFailure(error: unknown, aborted: boolean): Promise<void> {
@@ -833,17 +967,17 @@ export class Agent<TMetadata = unknown> {
 		await this.processEvents({ type: "agent_end", messages: [failureMessage] });
 	}
 
-	private async finalizeRunLifecycle(failure: unknown): Promise<unknown> {
+	private async finalizeRunLifecycle(runOutcome: RunOutcome): Promise<RunOutcome> {
 		const run = this.activeRun;
-		if (!run || !this.queueLifecycleHooks) return undefined;
-		let finalizationFailure: unknown;
+		if (!run || !this.queueLifecycleHooks) return { ok: true };
+		let outcome: RunOutcome = { ok: true };
 		try {
 			if (!run.disposition) {
 				run.disposition =
 					run.queueDisposition ??
 					({
 						disposition: run.abortController.signal.aborted ? "aborted" : "error",
-						error: failure,
+						error: runOutcome.ok ? undefined : runOutcome.reason,
 					} satisfies AgentQueueRunDispositionContext<TMetadata>);
 			}
 			if (!run.dispositionReported) {
@@ -851,7 +985,7 @@ export class Agent<TMetadata = unknown> {
 				await this.queueLifecycleHooks.onRunDisposition(run.disposition, run.abortController.signal);
 			}
 		} catch (error) {
-			finalizationFailure = error;
+			outcome = { ok: false, reason: error };
 		} finally {
 			try {
 				if (!run.settledReported && run.disposition) {
@@ -859,20 +993,22 @@ export class Agent<TMetadata = unknown> {
 					await this.queueLifecycleHooks.onSettled(run.disposition, run.abortController.signal);
 				}
 			} catch (error) {
-				finalizationFailure ??= error;
+				if (outcome.ok) outcome = { ok: false, reason: error };
 			}
 		}
-		return finalizationFailure;
+		return outcome;
 	}
 
-	private finishRun(failure: unknown): void {
+	private finishRun(outcome: RunOutcome): void {
+		const run = this.activeRun;
 		this._state.isStreaming = false;
 		this._state.streamingMessage = undefined;
 		this._state.pendingToolCalls = new Set<string>();
-		if (failure) {
-			this.activeRun?.reject(failure);
+		for (const item of run?.appliedItems ?? []) this.deleteQueueReservation(item);
+		if (this.queueLifecycleHooks && !outcome.ok) {
+			run?.reject(outcome.reason);
 		} else {
-			this.activeRun?.resolve();
+			run?.resolve();
 		}
 		this.activeRun = undefined;
 	}

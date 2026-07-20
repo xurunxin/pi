@@ -227,6 +227,66 @@ describe("Agent", () => {
 		expect(agent.state.isStreaming).toBe(false);
 	});
 
+	it("keeps hooks-disabled provider failure compatible across prompt and idle", async () => {
+		const providerEntered = createDeferred();
+		const providerGate = createDeferred();
+		const agent = new Agent({
+			streamFn: async () => {
+				providerEntered.resolve();
+				await providerGate.promise;
+				throw new Error("legacy provider failed");
+			},
+		});
+
+		const prompt = agent.prompt("hello");
+		await providerEntered.promise;
+		let idleResolved = false;
+		const idle = agent.waitForIdle().then(() => {
+			idleResolved = true;
+		});
+		expect(idleResolved).toBe(false);
+		expect(agent.state.isStreaming).toBe(true);
+
+		providerGate.resolve();
+		await expect(prompt).resolves.toBeUndefined();
+		await expect(idle).resolves.toBeUndefined();
+		await expect(agent.waitForIdle()).resolves.toBeUndefined();
+		expect(idleResolved).toBe(true);
+		expect(agent.state.isStreaming).toBe(false);
+		expect(agent.state.errorMessage).toBe("legacy provider failed");
+	});
+
+	it("keeps hooks-disabled listener failure compatible across continue and idle", async () => {
+		const listenerEntered = createDeferred();
+		const listenerGate = createDeferred();
+		const agent = new Agent();
+		agent.state.messages = [{ role: "user", content: "continue", timestamp: Date.now() }];
+		agent.subscribe(async (event) => {
+			if (event.type === "agent_start") {
+				listenerEntered.resolve();
+				await listenerGate.promise;
+				throw new Error("legacy listener failed");
+			}
+		});
+
+		const continuation = agent.continue();
+		await listenerEntered.promise;
+		let idleResolved = false;
+		const idle = agent.waitForIdle().then(() => {
+			idleResolved = true;
+		});
+		expect(idleResolved).toBe(false);
+		expect(agent.state.isStreaming).toBe(true);
+
+		listenerGate.resolve();
+		await expect(continuation).resolves.toBeUndefined();
+		await expect(idle).resolves.toBeUndefined();
+		await expect(agent.waitForIdle()).resolves.toBeUndefined();
+		expect(idleResolved).toBe(true);
+		expect(agent.state.isStreaming).toBe(false);
+		expect(agent.state.errorMessage).toBe("legacy listener failed");
+	});
+
 	it("should pass the active abort signal to subscribers", async () => {
 		let receivedSignal: AbortSignal | undefined;
 		const agent = new Agent({

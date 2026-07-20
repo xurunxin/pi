@@ -64,6 +64,10 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 	return { promise, resolve };
 }
 
+async function allowAsyncWorkToAdvance(): Promise<void> {
+	await new Promise((resolve) => setTimeout(resolve, 10));
+}
+
 function hooks(overrides: Partial<AgentQueueLifecycleHooks> = {}): AgentQueueLifecycleHooks {
 	return {
 		onEnqueue: () => {},
@@ -645,5 +649,470 @@ describe("Agent durable queue lifecycle", () => {
 		await expect(agent.prompt("initial")).rejects.toBe(providerFailure);
 		expect(dispositions).toEqual(["error"]);
 		expect(settled).toEqual(["error"]);
+	});
+
+	it.each([undefined, null, 0, false, ""])(
+		"preserves the exact falsy provider failure %# for prompt and idle",
+		async (reason) => {
+			const providerEntered = deferred();
+			const providerGate = deferred();
+			const agent = new Agent({
+				streamFn: async () => {
+					providerEntered.resolve();
+					await providerGate.promise;
+					return await Promise.reject(reason);
+				},
+				queueLifecycleHooks: hooks(),
+			});
+
+			const prompt = agent.prompt("initial");
+			await providerEntered.promise;
+			const idle = agent.waitForIdle();
+			providerGate.resolve();
+
+			await expect(prompt).rejects.toBe(reason);
+			await expect(idle).rejects.toBe(reason);
+			expect(agent.state.isStreaming).toBe(false);
+		},
+	);
+
+	it.each([undefined, null, 0, false, ""])(
+		"keeps falsy disposition failure %# ahead of settled while still settling",
+		async (reason) => {
+			const settled = vi.fn();
+			const agent = new Agent({
+				streamFn: successfulStream(),
+				queueLifecycleHooks: hooks({
+					onRunDisposition: () => Promise.reject(reason),
+					onSettled: settled,
+				}),
+			});
+
+			const prompt = agent.prompt("initial");
+			const idle = agent.waitForIdle();
+			await expect(prompt).rejects.toBe(reason);
+			await expect(idle).rejects.toBe(reason);
+			expect(settled).toHaveBeenCalledTimes(1);
+		},
+	);
+
+	it("keeps the first executor failure ahead of synthesis, disposition, and settled failures", async () => {
+		const primary = new Error("provider failed first");
+		const synthesis = new Error("failure synthesis observer failed");
+		const disposition = vi.fn(() => Promise.reject(new Error("disposition failed")));
+		const settled = vi.fn(() => Promise.reject(new Error("settled failed")));
+		const agent = new Agent({
+			streamFn: () => {
+				throw primary;
+			},
+			queueLifecycleHooks: hooks({ onRunDisposition: disposition, onSettled: settled }),
+		});
+		agent.subscribe((event) => {
+			if (
+				event.type === "message_start" &&
+				event.message.role === "assistant" &&
+				event.message.stopReason === "error"
+			) {
+				throw synthesis;
+			}
+		});
+
+		const prompt = agent.prompt("initial");
+		const idle = agent.waitForIdle();
+		await expect(prompt).rejects.toBe(primary);
+		await expect(idle).rejects.toBe(primary);
+		expect(disposition).toHaveBeenCalledTimes(1);
+		expect(settled).toHaveBeenCalledTimes(1);
+	});
+
+	it.each(["message_start", "message_end", "onApplied"] as const)(
+		"never rolls back committed context after %s failure",
+		async (failurePoint) => {
+			const failure = new Error(`${failurePoint} failed`);
+			const provider = vi.fn();
+			const dispositions: string[] = [];
+			const settled: string[] = [];
+			let committedContext: readonly AgentMessage[] | undefined;
+			const enqueueCalls = vi.fn();
+			const agent = new Agent({
+				streamFn: successfulStream(provider),
+				queueLifecycleHooks: hooks({
+					onEnqueue: enqueueCalls,
+					onContextApplied: ({ context }) => {
+						committedContext = context;
+					},
+					onApplied: () => {
+						if (failurePoint === "onApplied") throw failure;
+					},
+					onRunDisposition: ({ disposition }) => {
+						dispositions.push(disposition);
+					},
+					onSettled: ({ disposition }) => {
+						settled.push(disposition);
+					},
+				}),
+			});
+			agent.subscribe((event) => {
+				if (failurePoint === "onApplied") return;
+				if (event.type === failurePoint && event.message.role === "user" && event.message.content === "queued") {
+					throw failure;
+				}
+			});
+			await agent.steerAsync(userMessage("queued"), {
+				id: `authority-${failurePoint}`,
+				payloadDigest: `sha256:authority-${failurePoint}`,
+			});
+
+			await expect(agent.prompt("initial")).rejects.toBe(failure);
+
+			expect(committedContext).toContainEqual(expect.objectContaining({ role: "user", content: "queued" }));
+			if (failurePoint !== "message_start") {
+				expect(agent.state.messages).toContainEqual(expect.objectContaining({ role: "user", content: "queued" }));
+			}
+			expect(agent.hasQueuedMessages()).toBe(false);
+			expect(dispositions).toEqual(["context_applied"]);
+			expect(settled).toEqual(["context_applied"]);
+			expect(provider).not.toHaveBeenCalled();
+			await agent.steerAsync(userMessage("fresh terminal reuse"), {
+				id: `authority-${failurePoint}`,
+				payloadDigest: `sha256:authority-${failurePoint}`,
+			});
+			expect(enqueueCalls).toHaveBeenCalledTimes(2);
+			await agent.clearSteeringQueueAsync();
+		},
+	);
+
+	it("replays a context-applied id only until the current run settles", async () => {
+		const appliedEntered = deferred();
+		const appliedGate = deferred();
+		const enqueueCalls = vi.fn();
+		const agent = new Agent({
+			streamFn: successfulStream(),
+			queueLifecycleHooks: hooks({
+				onEnqueue: enqueueCalls,
+				onApplied: async () => {
+					appliedEntered.resolve();
+					await appliedGate.promise;
+				},
+			}),
+		});
+		const identity = { id: "live-applied", payloadDigest: "sha256:live-applied" };
+		const canonical = await agent.steerAsync(userMessage("canonical"), identity);
+
+		const prompt = agent.prompt("initial");
+		await appliedEntered.promise;
+		await expect(agent.steerAsync(userMessage("live replay"), identity)).resolves.toBe(canonical);
+		expect(enqueueCalls).toHaveBeenCalledTimes(1);
+		appliedGate.resolve();
+		await prompt;
+
+		await agent.steerAsync(userMessage("fresh terminal reuse"), identity);
+		expect(enqueueCalls).toHaveBeenCalledTimes(2);
+		await agent.clearSteeringQueueAsync();
+	});
+
+	it("bounds reservations to pending, queued, cancellation, applied settlement, and reset epochs", async () => {
+		let rejectEnqueue = true;
+		let rejectCancel = false;
+		let rejectApplied = false;
+		const enqueueCalls = new Map<string, number>();
+		const agent = new Agent({
+			streamFn: successfulStream(),
+			queueLifecycleHooks: hooks({
+				onEnqueue: ({ item }) => {
+					enqueueCalls.set(item.id, (enqueueCalls.get(item.id) ?? 0) + 1);
+					if (item.id === "enqueue-failure" && rejectEnqueue) throw new Error("enqueue failed");
+				},
+				onCancel: () => {
+					if (rejectCancel) throw new Error("cancel failed");
+				},
+				onApplied: () => {
+					if (rejectApplied) throw new Error("applied failed");
+				},
+			}),
+		});
+
+		await expect(
+			agent.steerAsync(userMessage("failed"), {
+				id: "enqueue-failure",
+				payloadDigest: "sha256:enqueue-failure",
+			}),
+		).rejects.toThrow("enqueue failed");
+		rejectEnqueue = false;
+		await agent.steerAsync(userMessage("fresh"), {
+			id: "enqueue-failure",
+			payloadDigest: "sha256:enqueue-failure",
+		});
+		expect(enqueueCalls.get("enqueue-failure")).toBe(2);
+		await agent.clearSteeringQueueAsync();
+
+		const cancelItem = await agent.steerAsync(userMessage("cancel"), {
+			id: "cancel-terminal",
+			payloadDigest: "sha256:cancel-terminal",
+		});
+		await expect(
+			agent.steerAsync(userMessage("cancel replay"), {
+				id: "cancel-terminal",
+				payloadDigest: "sha256:cancel-terminal",
+			}),
+		).resolves.toBe(cancelItem);
+		await agent.clearSteeringQueueAsync();
+		await agent.steerAsync(userMessage("cancel fresh"), {
+			id: "cancel-terminal",
+			payloadDigest: "sha256:cancel-terminal",
+		});
+		expect(enqueueCalls.get("cancel-terminal")).toBe(2);
+		await agent.clearSteeringQueueAsync();
+
+		await agent.steerAsync(userMessage("applied"), {
+			id: "applied-terminal",
+			payloadDigest: "sha256:applied-terminal",
+		});
+		await agent.prompt("initial");
+		await agent.steerAsync(userMessage("applied fresh"), {
+			id: "applied-terminal",
+			payloadDigest: "sha256:applied-terminal",
+		});
+		expect(enqueueCalls.get("applied-terminal")).toBe(2);
+		await agent.clearSteeringQueueAsync();
+
+		rejectApplied = true;
+		await agent.steerAsync(userMessage("failed settlement"), {
+			id: "applied-failure",
+			payloadDigest: "sha256:applied-failure",
+		});
+		await expect(agent.prompt("initial")).rejects.toThrow("applied failed");
+		rejectApplied = false;
+		await agent.steerAsync(userMessage("fresh after failed settlement"), {
+			id: "applied-failure",
+			payloadDigest: "sha256:applied-failure",
+		});
+		expect(enqueueCalls.get("applied-failure")).toBe(2);
+		await agent.clearSteeringQueueAsync();
+
+		await agent.steerAsync(userMessage("reset"), { id: "reset-epoch", payloadDigest: "sha256:reset-epoch" });
+		rejectCancel = true;
+		await expect(agent.resetAsync()).rejects.toThrow("cancel failed");
+		await expect(
+			agent.steerAsync(userMessage("reset replay"), {
+				id: "reset-epoch",
+				payloadDigest: "sha256:reset-epoch",
+			}),
+		).resolves.toMatchObject({ message: expect.objectContaining({ content: "reset" }) });
+		expect(enqueueCalls.get("reset-epoch")).toBe(1);
+		rejectCancel = false;
+		await agent.resetAsync();
+		await agent.steerAsync(userMessage("new epoch"), {
+			id: "reset-epoch",
+			payloadDigest: "sha256:reset-epoch",
+		});
+		expect(enqueueCalls.get("reset-epoch")).toBe(2);
+		await agent.clearSteeringQueueAsync();
+	});
+
+	it("waits for pending admissions and blocks unique admission during reset", async () => {
+		const enqueueGate = deferred();
+		const enqueueEntered = deferred();
+		const cancelGate = deferred();
+		const cancelEntered = deferred();
+		const enqueued: string[] = [];
+		const cancelled: string[] = [];
+		const agent = new Agent({
+			queueLifecycleHooks: hooks({
+				onEnqueue: async ({ item }) => {
+					enqueued.push(item.id);
+					if (item.id === "pending-before-reset") {
+						enqueueEntered.resolve();
+						await enqueueGate.promise;
+					}
+				},
+				onCancel: async ({ items }) => {
+					cancelled.push(...items.map((item) => item.id));
+					cancelEntered.resolve();
+					await cancelGate.promise;
+				},
+			}),
+		});
+
+		const pending = agent.steerAsync(userMessage("pending"), {
+			id: "pending-before-reset",
+			payloadDigest: "sha256:pending-before-reset",
+		});
+		await enqueueEntered.promise;
+		const pendingReplay = agent.steerAsync(userMessage("pending replay"), {
+			id: "pending-before-reset",
+			payloadDigest: "sha256:pending-before-reset",
+		});
+		const reset = agent.resetAsync();
+		const afterReset = agent.steerAsync(userMessage("new epoch"), {
+			id: "unique-during-reset",
+			payloadDigest: "sha256:unique-during-reset",
+		});
+		expect(enqueued).toEqual(["pending-before-reset"]);
+		enqueueGate.resolve();
+		const canonical = await pending;
+		await expect(pendingReplay).resolves.toBe(canonical);
+		await cancelEntered.promise;
+		expect(cancelled).toEqual(["pending-before-reset"]);
+		expect(enqueued).toEqual(["pending-before-reset"]);
+		cancelGate.resolve();
+		await reset;
+		await afterReset;
+		expect(enqueued).toEqual(["pending-before-reset", "unique-during-reset"]);
+	});
+
+	it("does not retain many successfully cancelled terminal ids", async () => {
+		const enqueueCalls = vi.fn();
+		const agent = new Agent({ queueLifecycleHooks: hooks({ onEnqueue: enqueueCalls }) });
+		for (let index = 0; index < 20; index += 1) {
+			const identity = { id: `terminal-${index}`, payloadDigest: `sha256:terminal-${index}` };
+			await agent.steerAsync(userMessage(`first-${index}`), identity);
+			await agent.clearSteeringQueueAsync();
+			await agent.steerAsync(userMessage(`fresh-${index}`), identity);
+			await agent.clearSteeringQueueAsync();
+		}
+		expect(enqueueCalls).toHaveBeenCalledTimes(40);
+		expect(agent.hasQueuedMessages()).toBe(false);
+	});
+
+	it("treats a cancellation-owned FIFO head as a barrier and retries after cancel failure", async () => {
+		const cancelEntered = deferred();
+		const cancelGate = deferred();
+		const order: string[] = [];
+		const provider = vi.fn(() => order.push("provider"));
+		const agent = new Agent({
+			streamFn: successfulStream(provider),
+			queueLifecycleHooks: hooks({
+				onCancel: async () => {
+					cancelEntered.resolve();
+					await cancelGate.promise;
+					throw new Error("cancel failed");
+				},
+				onContextApplied: ({ batch }) => {
+					order.push(`apply:${batch.items.map((item) => item.id).join(",")}`);
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("head"), { id: "barrier-head", payloadDigest: "sha256:barrier-head" });
+		const cancel = agent.clearSteeringQueueAsync();
+		await cancelEntered.promise;
+		const prompt = agent.prompt("initial");
+		await allowAsyncWorkToAdvance();
+		expect(provider).not.toHaveBeenCalled();
+		cancelGate.resolve();
+		await expect(cancel).rejects.toThrow("cancel failed");
+		await prompt;
+		expect(order[0]).toBe("apply:barrier-head");
+		expect(order[1]).toBe("provider");
+	});
+
+	it("retries the same poll after cancel success and applies the next FIFO item", async () => {
+		const cancelEntered = deferred();
+		const cancelGate = deferred();
+		const order: string[] = [];
+		const provider = vi.fn(() => order.push("provider"));
+		const agent = new Agent({
+			streamFn: successfulStream(provider),
+			queueLifecycleHooks: hooks({
+				onCancel: async () => {
+					cancelEntered.resolve();
+					await cancelGate.promise;
+				},
+				onContextApplied: ({ batch }) => {
+					order.push(`apply:${batch.items.map((item) => item.id).join(",")}`);
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("cancelled head"), {
+			id: "cancelled-head",
+			payloadDigest: "sha256:cancelled-head",
+		});
+		const cancel = agent.clearSteeringQueueAsync();
+		await cancelEntered.promise;
+		await agent.steerAsync(userMessage("next"), { id: "next-item", payloadDigest: "sha256:next-item" });
+		const prompt = agent.prompt("initial");
+		await allowAsyncWorkToAdvance();
+		expect(provider).not.toHaveBeenCalled();
+		cancelGate.resolve();
+		await cancel;
+		await prompt;
+		expect(order[0]).toBe("apply:next-item");
+		expect(order[1]).toBe("provider");
+	});
+
+	it("all mode waits for every claimed member instead of bypassing it", async () => {
+		const cancelEntered = deferred();
+		const cancelGate = deferred();
+		const batches: string[][] = [];
+		const provider = vi.fn();
+		const agent = new Agent({
+			steeringMode: "all",
+			streamFn: successfulStream(provider),
+			queueLifecycleHooks: hooks({
+				onCancel: async () => {
+					cancelEntered.resolve();
+					await cancelGate.promise;
+					throw new Error("cancel failed");
+				},
+				onBeforeDrain: ({ items }) => {
+					batches.push(items.map((item) => item.id));
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("head"), { id: "all-head", payloadDigest: "sha256:all-head" });
+		await agent.steerAsync(userMessage("middle"), { id: "all-middle", payloadDigest: "sha256:all-middle" });
+		const cancel = agent.clearSteeringQueueAsync();
+		await cancelEntered.promise;
+		await agent.steerAsync(userMessage("tail"), { id: "all-tail", payloadDigest: "sha256:all-tail" });
+		const prompt = agent.prompt("initial");
+		await allowAsyncWorkToAdvance();
+		expect(provider).not.toHaveBeenCalled();
+		expect(batches).toEqual([]);
+		cancelGate.resolve();
+		await expect(cancel).rejects.toThrow("cancel failed");
+		await prompt;
+		expect(batches[0]).toEqual(["all-head", "all-middle", "all-tail"]);
+	});
+
+	it("does not let follow-up pass blocked steering and aborts barrier waits without provider calls", async () => {
+		const cancelEntered = deferred();
+		const cancelGate = deferred();
+		const provider = vi.fn();
+		const applied: string[] = [];
+		const agent = new Agent({
+			streamFn: successfulStream(provider),
+			queueLifecycleHooks: hooks({
+				onCancel: async () => {
+					cancelEntered.resolve();
+					await cancelGate.promise;
+				},
+				onContextApplied: ({ batch }) => {
+					applied.push(...batch.items.map((item) => item.id));
+				},
+			}),
+		});
+		await agent.steerAsync(userMessage("blocked steering"), {
+			id: "blocked-steer",
+			payloadDigest: "sha256:blocked-steer",
+		});
+		await agent.followUpAsync(userMessage("follow-up"), {
+			id: "blocked-follow",
+			payloadDigest: "sha256:blocked-follow",
+		});
+		const cancel = agent.clearSteeringQueueAsync();
+		await cancelEntered.promise;
+		const prompt = agent.prompt("initial");
+		await allowAsyncWorkToAdvance();
+		expect(applied).toEqual([]);
+		expect(provider).not.toHaveBeenCalled();
+		agent.abort();
+		await expect(prompt).rejects.toThrow();
+		expect(applied).toEqual([]);
+		expect(provider).not.toHaveBeenCalled();
+		cancelGate.resolve();
+		await cancel;
+		await agent.clearFollowUpQueueAsync();
+		await agent.prompt("fresh after abort");
+		expect(provider).toHaveBeenCalledTimes(1);
 	});
 });

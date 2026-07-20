@@ -394,7 +394,13 @@ Failure boundaries are explicit:
 
 `onRunDisposition` is awaited before `agent_end`. `onSettled` is awaited after all `agent_end` subscribers and before `prompt()`, `continue()`, and `waitForIdle()` settle. Hook failures propagate to the async caller and are not retried by the agent.
 
+Queue ID replay is scoped to the current in-memory admission window. The reservation starts before `onEnqueue` and remains live while the item is pending, queued, claimed, or context-applied in the current run. Identical IDs and fingerprints share the canonical item during that window. The reservation is released after enqueue rejection, successful cancellation, applied-run settlement, or successful reset; reusing the ID after one of those terminal boundaries is a fresh admission and invokes `onEnqueue` again. Cross-process and cross-terminal replay decisions remain the durable host's responsibility.
+
+`resetAsync` blocks new unique admissions while it awaits pending admissions and cancels everything accepted into the current identity epoch. A successful reset starts a new epoch. If cancellation fails, the old queue and its live reservations remain available for retry.
+
 With lifecycle hooks configured, queue mutation must use `enqueue`, `steerAsync`, `followUpAsync`, `clearSteeringQueueAsync`, `clearFollowUpQueueAsync`, `clearAllQueuesAsync`, or `resetAsync`. The legacy synchronous mutation methods throw before changing state. Without lifecycle hooks, all existing synchronous APIs and low-level queue getters keep their historical behavior.
+
+Without lifecycle hooks, thrown loop or subscriber failures keep the historical behavior: the agent emits its synthesized error lifecycle, while `prompt()`, `continue()`, concurrent `waitForIdle()`, and later `waitForIdle()` resolve after cleanup. Only lifecycle-hook-enabled runs surface those failures by rejecting the async run and idle promises.
 
 ## Custom Message Types
 
